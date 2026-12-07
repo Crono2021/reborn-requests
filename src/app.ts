@@ -1,13 +1,16 @@
-// HTTP server: static pages, the collaborators' API and the admin API.
+// HTTP server: static pages, the public API, the collaborators' API and the
+// admin API.
 //
-// Collaborators send their token as `Authorization: Bearer rq_…`; the admin
-// logs in with the password and gets a session id kept in memory only. No
-// cookies are used, so there is nothing to forge across sites (no CSRF).
+// Anyone may search, ask and vote (no account; limited per address, in
+// memory). Collaborators send their token as `Authorization: Bearer rq_…` to
+// accept, reject or mark requests as done. The admin logs in with the
+// password (session id kept in memory) to manage tokens. No cookies are used,
+// so there is nothing to forge across sites (no CSRF).
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
-import { InvalidError, LimitError, NotFoundError, STATUSES, type Info, type Kind, type RequestRow, type Status, Store } from "./db.ts";
+import { checkTarget, InvalidError, NotFoundError, STATUSES, type Info, type Kind, type RequestRow, type Status, Store } from "./db.ts";
 import { posterUrl, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
 export interface Config {
@@ -18,7 +21,12 @@ export interface Config {
 
 const BODY_MAX = 4 * 1024;
 const SESSION_TTL_MS = 12 * 3600_000;
-const SEARCHES_PER_MINUTE = 30;
+/** TMDB searches per minute and address. */
+export const SEARCHES_PER_MINUTE = 20;
+/** Requests and votes per day and address. */
+export const ASKS_PER_DAY = 10;
+/** Distinct (address, title) votes remembered per day; past it no more votes count. */
+const VOTES_SEEN_MAX = 200_000;
 const SEARCH_TTL_MS = 10 * 60_000;
 const SEARCH_CACHE_MAX = 2000;
 const TMDB_SLOTS = 2;
@@ -120,21 +128,22 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
 }
 
 /** What clients see of a request. */
-function view(r: RequestRow, admin = false) {
+function view(r: RequestRow) {
   return {
     id: r.id,
     type: r.kind,
     tmdb_id: r.tmdb_id,
     season: r.season,
     status: r.status,
+    votes: r.votes,
+    nick: r.nick,
     title: r.title,
     year: r.year,
     poster: posterUrl(r.poster_path),
     note: r.note,
-    created_by: r.created_by,
-    votes: r.votes,
-    ...(admin ? { updated_at: r.updated_at } : { voted: r.voted }),
+    handled_by: r.handled_by,
     created_at: r.created_at,
+    updated_at: r.updated_at,
   };
 }
 
@@ -143,6 +152,17 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
   const sessions = new Map<string, number>();
   const authFailures = new Limiter(AUTH_WINDOW_MS, AUTH_FAILURES);
   const searches = new Limiter(60_000, SEARCHES_PER_MINUTE);
+  const asks = new Limiter(86_400_000, ASKS_PER_DAY);
+  /** "address|title" already counted today: one vote per address, title and day. */
+  let voted = { day: -1, seen: new Set<string>() };
+  const firstVote = (ip: string, key: string) => {
+    const day = Math.floor(Date.now() / 86_400_000);
+    if (voted.day !== day) voted = { day, seen: new Set() };
+    const k = `${ip}|${key}`;
+    if (voted.seen.has(k) || voted.seen.size >= VOTES_SEEN_MAX) return false;
+    voted.seen.add(k);
+    return true;
+  };
   const cache = new Map<string, { at: number; hits: Awaited<ReturnType<Tmdb["search"]>> }>();
   let tmdbBusy = 0;
   const files = new Map<string, Buffer>();
@@ -208,14 +228,10 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
     }
     if (m === "GET" && path === "/healthz") return send(res, 200, { ok: true });
 
-    // ───── collaborators ─────
-    if (path === "/api/me" && m === "GET") {
-      const me = collaborator(req);
-      return send(res, 200, { label: me.label, search: tmdb.enabled });
-    }
+    // ───── public ─────
+    if (path === "/api/info" && m === "GET") return send(res, 200, { search: tmdb.enabled });
     if (path === "/api/search" && m === "GET") {
-      const me = collaborator(req);
-      if (!searches.hit(`t${me.id}`)) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
+      if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
       const kind = parseKind(url.searchParams.get("type"));
       const q = (url.searchParams.get("q") ?? "").replace(/\p{Cc}/gu, "").trim();
       if ([...q].length < 2 || [...q].length > 100) throw new HttpError(400, "invalid", "the search must have 2 to 100 characters");
@@ -236,7 +252,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
         if (cache.size >= SEARCH_CACHE_MAX) cache.clear();
         cache.set(key, c);
       }
-      const marks = store.marks(kind, c.hits.map((h) => h.tmdb_id), me.id);
+      const marks = store.marks(kind, c.hits.map((h) => h.tmdb_id));
       return send(res, 200, {
         results: c.hits.map((h) => ({
           tmdb_id: h.tmdb_id,
@@ -244,36 +260,45 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
           original_title: h.original_title,
           year: h.year,
           poster: posterUrl(h.poster_path),
-          status: marks.get(h.tmdb_id)?.status ?? null,
-          voted: marks.get(h.tmdb_id)?.voted ?? false,
+          status: marks.get(h.tmdb_id) ?? null,
         })),
       });
     }
     if (path === "/api/requests" && m === "GET") {
-      const me = collaborator(req);
       const which = url.searchParams.get("status") ?? "open";
       const statuses: Status[] = which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : ["pending", "approved"];
-      const { items, total } = store.listRequests({ statuses, me: me.id, limit: 200 });
-      return send(res, 200, { total, items: items.map((r) => view(r)) });
+      const { items, total } = store.listRequests({ statuses, limit: 200 });
+      return send(res, 200, { total, items: items.map(view) });
     }
     if (path === "/api/requests" && m === "POST") {
-      const me = collaborator(req);
+      const ip = ipOf(req);
+      // every attempt counts, so repeats cannot be used to make TMDB lookups
+      if (!asks.hit(ip)) throw new HttpError(429, "rate_limited", "daily limit reached; try again tomorrow");
       const b = await readJson(req);
       const kind = parseKind(b.type);
       const tmdbId = Number(b.tmdb_id);
       const season = b.season === undefined || b.season === null || b.season === "" ? null : Number(b.season);
-      if (!Number.isInteger(tmdbId) || tmdbId <= 0 || tmdbId > 99_999_999) throw new HttpError(400, "invalid", "invalid TMDB id");
-      if (kind === "movie" && season !== null) throw new HttpError(400, "invalid", "a film has no seasons");
+      checkTarget(kind, tmdbId, season);
       // known titles need no TMDB lookup
-      const known = store.findRequest(kind, tmdbId, season, me.id) ?? store.findRequest(kind, tmdbId, null, me.id);
+      const known = store.findRequest(kind, tmdbId, season) ?? store.findRequest(kind, tmdbId, null);
       const info = known?.title ? { title: known.title, year: known.year, poster_path: known.poster_path } : await infoFor(kind, tmdbId);
-      try {
-        const r = store.submit(me.id, kind, tmdbId, season, info);
-        return send(res, r.created ? 201 : 200, { request: view(r.request), created: r.created, counted: r.counted });
-      } catch (e) {
-        if (e instanceof LimitError) throw new HttpError(429, "rate_limited", "daily limit of new requests reached");
-        throw e;
-      }
+      const vote = firstVote(ip, `${kind}:${tmdbId}:${season ?? -1}`);
+      const r = store.submit(kind, tmdbId, season, typeof b.nick === "string" ? b.nick : null, info, vote);
+      return send(res, r.created ? 201 : 200, { request: view(r.request), created: r.created, counted: r.counted });
+    }
+
+    // ───── collaborators ─────
+    if (path === "/api/me" && m === "GET") {
+      const me = collaborator(req);
+      return send(res, 200, { label: me.label });
+    }
+    const decide = path.match(/^\/api\/requests\/(\d+)\/status$/);
+    if (decide && m === "POST") {
+      const me = collaborator(req);
+      const b = await readJson(req);
+      if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
+      store.setStatus(parseId(decide[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), { label: me.label, token: me.id });
+      return send(res, 204, undefined);
     }
 
     // ───── admin ─────
@@ -312,20 +337,16 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
       }
       if (parts[0] === "requests") {
         if (parts.length === 1 && m === "GET") {
-          const s = url.searchParams.get("status") ?? "pending";
-          const statuses = (s === "all" ? [...STATUSES] : s.split(",")).filter((x): x is Status => STATUSES.includes(x as Status));
+          const st = url.searchParams.get("status") ?? "pending";
+          const statuses = (st === "all" ? [...STATUSES] : st.split(",")).filter((x): x is Status => STATUSES.includes(x as Status));
           const kind = url.searchParams.get("type");
-          const { items, total } = store.listRequests({
-            statuses,
-            kind: kind === "movie" || kind === "series" ? kind : undefined,
-            limit: 500,
-          });
-          return send(res, 200, { total, pending: store.pendingCount(), items: items.map((r) => view(r, true)) });
+          const { items, total } = store.listRequests({ statuses, kind: kind === "movie" || kind === "series" ? kind : undefined, limit: 500 });
+          return send(res, 200, { total, pending: store.pendingCount(), items: items.map(view) });
         }
         if (parts.length === 2 && m === "POST") {
           const b = await readJson(req);
           if (!STATUSES.includes(b.status as Status)) throw new HttpError(400, "invalid", "unknown status");
-          store.setStatus(parseId(parts[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""));
+          store.setStatus(parseId(parts[1]), b.status as Status, b.note === undefined ? undefined : String(b.note ?? ""), { label: "admin", token: null });
           return send(res, 204, undefined);
         }
         if (parts.length === 2 && m === "DELETE") {

@@ -1,5 +1,6 @@
-// SQLite storage (node:sqlite). Only what the request web needs: collaborator
-// tokens (hashed), requests and votes. No IP address is ever stored.
+// SQLite storage (node:sqlite): requests (anyone may ask, no account) and
+// collaborator tokens (hashed). No IP address is ever stored: per-address
+// limits and "one vote per address" live in memory in the HTTP layer.
 import { createHash, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
@@ -11,9 +12,8 @@ export const STATUSES: readonly Status[] = ["pending", "approved", "rejected", "
 const WHOLE = -1;
 /** Requests waiting for a decision; past it new titles are refused. */
 export const MAX_PENDING = 2000;
-/** New titles per collaborator and 24 h (votes on existing ones are free). */
-export const NEW_PER_DAY = 10;
 export const MAX_LABEL = 40;
+export const MAX_NICK = 32;
 export const MAX_NOTE = 300;
 
 const MIGRATIONS = [
@@ -31,23 +31,19 @@ const MIGRATIONS = [
      tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
      season INTEGER NOT NULL DEFAULT -1,
      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','done')),
+     votes INTEGER NOT NULL DEFAULT 1,
+     nick TEXT,
      title TEXT,
      year INTEGER,
      poster_path TEXT,
      note TEXT,
-     created_by INTEGER REFERENCES tokens(id) ON DELETE SET NULL,
+     handled_by TEXT,
+     handled_by_token INTEGER REFERENCES tokens(id) ON DELETE SET NULL,
      created_at INTEGER NOT NULL,
      updated_at INTEGER NOT NULL,
      UNIQUE (kind, tmdb_id, season)
    );
-   CREATE INDEX requests_status ON requests(status);
-   CREATE INDEX requests_creator ON requests(created_by, created_at);
-   CREATE TABLE votes (
-     request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
-     token_id INTEGER NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
-     created_at INTEGER NOT NULL,
-     PRIMARY KEY (request_id, token_id)
-   );`,
+   CREATE INDEX requests_status ON requests(status, votes DESC);`,
 ];
 
 export const now = () => Math.floor(Date.now() / 1000);
@@ -68,13 +64,13 @@ export interface RequestRow {
   tmdb_id: number;
   season: number | null;
   status: Status;
+  votes: number;
+  nick: string | null;
   title: string | null;
   year: number | null;
   poster_path: string | null;
   note: string | null;
-  created_by: string | null;
-  votes: number;
-  voted: boolean;
+  handled_by: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -85,30 +81,28 @@ export interface TokenRow {
   created_at: number;
   last_used_at: number | null;
   revoked: boolean;
-  requests: number;
+  handled: number;
 }
 
-const SELECT = `SELECT r.id, r.kind, r.tmdb_id, r.season, r.status, r.title, r.year, r.poster_path, r.note,
-    t.label AS created_by, r.created_at, r.updated_at,
-    (SELECT COUNT(*) FROM votes v WHERE v.request_id = r.id) AS votes,
-    EXISTS (SELECT 1 FROM votes v WHERE v.request_id = r.id AND v.token_id = :me) AS voted
-  FROM requests r LEFT JOIN tokens t ON t.id = r.created_by`;
+const SELECT = `SELECT id, kind, tmdb_id, season, status, votes, nick, title, year, poster_path, note,
+    handled_by, created_at, updated_at FROM requests`;
 
 function toRow(r: Record<string, unknown>): RequestRow {
   const season = Number(r.season);
+  const s = (k: string) => (r[k] as string | null) ?? null;
   return {
     id: Number(r.id),
     kind: r.kind as Kind,
     tmdb_id: Number(r.tmdb_id),
     season: season === WHOLE ? null : season,
     status: r.status as Status,
-    title: (r.title as string | null) ?? null,
-    year: r.year == null ? null : Number(r.year),
-    poster_path: (r.poster_path as string | null) ?? null,
-    note: (r.note as string | null) ?? null,
-    created_by: (r.created_by as string | null) ?? null,
     votes: Number(r.votes),
-    voted: Number(r.voted) === 1,
+    nick: s("nick"),
+    title: s("title"),
+    year: r.year == null ? null : Number(r.year),
+    poster_path: s("poster_path"),
+    note: s("note"),
+    handled_by: s("handled_by"),
     created_at: Number(r.created_at),
     updated_at: Number(r.updated_at),
   };
@@ -119,6 +113,13 @@ export function cleanText(s: unknown, max: number): string | null {
   if (typeof s !== "string") return null;
   const t = [...s.replace(/\p{Cc}/gu, "")].slice(0, max).join("").trim();
   return t || null;
+}
+
+/** Throws InvalidError unless (kind, id, season) is a valid request target. */
+export function checkTarget(kind: Kind, tmdbId: number, season: number | null) {
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0 || tmdbId > 99_999_999) throw new InvalidError("invalid TMDB id");
+  if (kind === "movie" && season !== null) throw new InvalidError("a film has no seasons");
+  if (season !== null && (!Number.isInteger(season) || season < 0 || season > 500)) throw new InvalidError("invalid season");
 }
 
 export class Store {
@@ -145,25 +146,23 @@ export class Store {
     this.db.close();
   }
 
-  // ───────── tokens ─────────
+  // ───────── collaborator tokens ─────────
 
   /** Creates a collaborator token; the clear token is returned only here. */
   createToken(label: string): { id: number; token: string } {
     const l = cleanText(label, MAX_LABEL);
     if (!l) throw new InvalidError("label required");
     const token = `rq_${randomBytes(32).toString("base64url")}`;
-    const r = this.db
-      .prepare("INSERT INTO tokens (label, hash, created_at) VALUES (?, ?, ?)")
-      .run(l, hashToken(token), now());
+    const r = this.db.prepare("INSERT INTO tokens (label, hash, created_at) VALUES (?, ?, ?)").run(l, hashToken(token), now());
     return { id: Number(r.lastInsertRowid), token };
   }
 
-  /** Token id and label for a valid, not revoked token (and marks it used). */
+  /** Id and label of a valid, not revoked token (and marks it used). */
   authenticate(token: string): { id: number; label: string } | null {
     if (!token.startsWith("rq_") || token.length > 100) return null;
-    const r = this.db
-      .prepare("SELECT id, label FROM tokens WHERE hash = ? AND revoked = 0")
-      .get(hashToken(token)) as { id: number; label: string } | undefined;
+    const r = this.db.prepare("SELECT id, label FROM tokens WHERE hash = ? AND revoked = 0").get(hashToken(token)) as
+      | { id: number; label: string }
+      | undefined;
     if (!r) return null;
     this.db.prepare("UPDATE tokens SET last_used_at = ? WHERE id = ?").run(now(), r.id);
     return { id: Number(r.id), label: r.label };
@@ -174,7 +173,7 @@ export class Store {
       this.db
         .prepare(
           `SELECT t.id, t.label, t.created_at, t.last_used_at, t.revoked,
-             (SELECT COUNT(*) FROM requests r WHERE r.created_by = t.id) AS requests
+             (SELECT COUNT(*) FROM requests r WHERE r.handled_by_token = t.id) AS handled
            FROM tokens t ORDER BY t.revoked, t.id DESC`,
         )
         .all() as Record<string, unknown>[]
@@ -184,7 +183,7 @@ export class Store {
       created_at: Number(r.created_at),
       last_used_at: r.last_used_at == null ? null : Number(r.last_used_at),
       revoked: Number(r.revoked) === 1,
-      requests: Number(r.requests),
+      handled: Number(r.handled),
     }));
   }
 
@@ -194,77 +193,62 @@ export class Store {
 
   // ───────── requests ─────────
 
-  getRequest(id: number, me = 0): RequestRow | null {
-    const r = this.db.prepare(`${SELECT} WHERE r.id = :id`).get({ id, me });
+  getRequest(id: number): RequestRow | null {
+    const r = this.db.prepare(`${SELECT} WHERE id = ?`).get(id);
     return r ? toRow(r as Record<string, unknown>) : null;
   }
 
-  findRequest(kind: Kind, tmdbId: number, season: number | null, me = 0): RequestRow | null {
-    const r = this.db
-      .prepare(`${SELECT} WHERE r.kind = :kind AND r.tmdb_id = :tmdb AND r.season = :season`)
-      .get({ kind, tmdb: tmdbId, season: season ?? WHOLE, me });
+  findRequest(kind: Kind, tmdbId: number, season: number | null): RequestRow | null {
+    const r = this.db.prepare(`${SELECT} WHERE kind = ? AND tmdb_id = ? AND season = ?`).get(kind, tmdbId, season ?? WHOLE);
     return r ? toRow(r as Record<string, unknown>) : null;
   }
 
   /**
-   * Asks for a title, or adds the collaborator's vote to an existing request.
-   * `counted` is false when it already had their vote, or is closed
-   * (rejected or done), which takes no votes.
+   * Asks for a title, or adds a vote to an existing request when `vote`
+   * (the caller decides whether this address may vote). Closed requests
+   * (rejected or done) take no votes. `counted` says whether a vote was added.
    */
   submit(
-    me: number,
     kind: Kind,
     tmdbId: number,
     season: number | null,
+    nick: string | null,
     info: Info,
+    vote: boolean,
   ): { request: RequestRow; created: boolean; counted: boolean } {
-    if (!Number.isInteger(tmdbId) || tmdbId <= 0 || tmdbId > 99_999_999) throw new InvalidError("invalid TMDB id");
-    if (kind === "movie" && season !== null) throw new InvalidError("a film has no seasons");
-    if (season !== null && (!Number.isInteger(season) || season < 0 || season > 500)) throw new InvalidError("invalid season");
+    checkTarget(kind, tmdbId, season);
     const t = now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = this.findRequest(kind, tmdbId, season, me);
+      const existing = this.findRequest(kind, tmdbId, season);
       let id: number;
       let created = false;
       let counted = false;
       if (existing) {
         id = existing.id;
-        if (!existing.voted && (existing.status === "pending" || existing.status === "approved")) {
-          this.db.prepare("INSERT INTO votes (request_id, token_id, created_at) VALUES (?, ?, ?)").run(id, me, t);
+        if (vote && (existing.status === "pending" || existing.status === "approved")) {
           this.db
             .prepare(
-              `UPDATE requests SET updated_at = ?, title = COALESCE(title, ?), year = COALESCE(year, ?),
-                 poster_path = COALESCE(poster_path, ?) WHERE id = ?`,
+              `UPDATE requests SET votes = votes + 1, updated_at = ?, title = COALESCE(title, ?),
+                 year = COALESCE(year, ?), poster_path = COALESCE(poster_path, ?) WHERE id = ?`,
             )
             .run(t, info.title, info.year, info.poster_path, id);
           counted = true;
         }
       } else {
-        const pending = Number(
-          (this.db.prepare("SELECT COUNT(*) AS n FROM requests WHERE status = 'pending'").get() as { n: number }).n,
-        );
+        const pending = Number((this.db.prepare("SELECT COUNT(*) AS n FROM requests WHERE status = 'pending'").get() as { n: number }).n);
         if (pending >= MAX_PENDING) throw new InvalidError("too many requests waiting; try again later");
-        const mine = Number(
-          (
-            this.db
-              .prepare("SELECT COUNT(*) AS n FROM requests WHERE created_by = ? AND created_at > ?")
-              .get(me, t - 86_400) as { n: number }
-          ).n,
-        );
-        if (mine >= NEW_PER_DAY) throw new LimitError();
         const r = this.db
           .prepare(
-            `INSERT INTO requests (kind, tmdb_id, season, title, year, poster_path, created_by, created_at, updated_at)
+            `INSERT INTO requests (kind, tmdb_id, season, nick, title, year, poster_path, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(kind, tmdbId, season ?? WHOLE, info.title, info.year, info.poster_path, me, t, t);
+          .run(kind, tmdbId, season ?? WHOLE, cleanText(nick, MAX_NICK), info.title, info.year, info.poster_path, t, t);
         id = Number(r.lastInsertRowid);
-        this.db.prepare("INSERT INTO votes (request_id, token_id, created_at) VALUES (?, ?, ?)").run(id, me, t);
         created = counted = true;
       }
       this.db.exec("COMMIT");
-      return { request: this.getRequest(id, me)!, created, counted };
+      return { request: this.getRequest(id)!, created, counted };
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
@@ -272,43 +256,45 @@ export class Store {
   }
 
   /** Requests in the given statuses, most voted first. */
-  listRequests(f: { statuses: Status[]; kind?: Kind; me?: number; limit?: number; offset?: number }): { items: RequestRow[]; total: number } {
+  listRequests(f: { statuses: Status[]; kind?: Kind; limit?: number; offset?: number }): { items: RequestRow[]; total: number } {
     const statuses = f.statuses.filter((s) => STATUSES.includes(s));
     if (statuses.length === 0) return { items: [], total: 0 };
-    const where = [`r.status IN (${statuses.map((s) => `'${s}'`).join(",")})`];
-    if (f.kind) where.push(`r.kind = '${f.kind === "series" ? "series" : "movie"}'`);
+    const where = [`status IN (${statuses.map((s) => `'${s}'`).join(",")})`];
+    if (f.kind) where.push(`kind = '${f.kind === "series" ? "series" : "movie"}'`);
     const w = where.join(" AND ");
-    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM requests r WHERE ${w}`).get() as { n: number }).n);
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM requests WHERE ${w}`).get() as { n: number }).n);
+    const order = statuses.length === 1 && statuses[0] === "done" ? "updated_at DESC" : "votes DESC, created_at DESC";
     const items = (
       this.db
-        .prepare(`${SELECT} WHERE ${w} ORDER BY votes DESC, r.created_at DESC, r.id DESC LIMIT :limit OFFSET :offset`)
-        .all({
-          me: f.me ?? 0,
-          limit: Math.min(Math.max(f.limit ?? 100, 0), 500),
-          offset: Math.max(f.offset ?? 0, 0),
-        }) as Record<string, unknown>[]
+        .prepare(`${SELECT} WHERE ${w} ORDER BY ${order}, id DESC LIMIT ? OFFSET ?`)
+        .all(Math.min(Math.max(f.limit ?? 100, 0), 500), Math.max(f.offset ?? 0, 0)) as Record<string, unknown>[]
     ).map(toRow);
     return { items, total };
   }
 
-  /** Request status of whole titles (for search results). */
-  marks(kind: Kind, ids: number[], me: number): Map<number, { status: Status; voted: boolean }> {
-    const out = new Map<number, { status: Status; voted: boolean }>();
+  /** Status of the whole-title request for each id (search results). */
+  marks(kind: Kind, ids: number[]): Map<number, Status> {
+    const out = new Map<number, Status>();
     for (const id of ids) {
-      const r = this.findRequest(kind, id, null, me);
-      if (r) out.set(id, { status: r.status, voted: r.voted });
+      const r = this.findRequest(kind, id, null);
+      if (r) out.set(id, r.status);
     }
     return out;
   }
 
-  setStatus(id: number, status: Status, note: string | null | undefined) {
+  /** Changes a request's status; `by` is who decided (a collaborator or the admin). */
+  setStatus(id: number, status: Status, note: string | undefined, by: { label: string; token: number | null }) {
     if (!STATUSES.includes(status)) throw new InvalidError("unknown status");
+    const t = now();
+    const reset = status === "pending";
     const n =
       note === undefined
-        ? this.db.prepare("UPDATE requests SET status = ?, updated_at = ? WHERE id = ?").run(status, now(), id)
+        ? this.db
+            .prepare("UPDATE requests SET status = ?, handled_by = ?, handled_by_token = ?, updated_at = ? WHERE id = ?")
+            .run(status, reset ? null : by.label, reset ? null : by.token, t, id)
         : this.db
-            .prepare("UPDATE requests SET status = ?, note = ?, updated_at = ? WHERE id = ?")
-            .run(status, cleanText(note, MAX_NOTE), now(), id);
+            .prepare("UPDATE requests SET status = ?, note = ?, handled_by = ?, handled_by_token = ?, updated_at = ? WHERE id = ?")
+            .run(status, cleanText(note, MAX_NOTE), reset ? null : by.label, reset ? null : by.token, t, id);
     if (n.changes === 0) throw new NotFoundError();
   }
 
@@ -320,5 +306,3 @@ export class Store {
     return Number((this.db.prepare("SELECT COUNT(*) AS n FROM requests WHERE status = 'pending'").get() as { n: number }).n);
   }
 }
-
-export class LimitError extends Error {}

@@ -30,19 +30,20 @@
             <h2>Peticiones</h2>
             <div class="seg" role="group" aria-label="Estado">
               <button type="button" data-status="pending" aria-pressed="true">Pendientes</button>
-              <button type="button" data-status="approved" aria-pressed="false">Aprobadas</button>
-              <button type="button" data-status="done" aria-pressed="false">Disponibles</button>
+              <button type="button" data-status="approved" aria-pressed="false">Aceptadas</button>
+              <button type="button" data-status="done" aria-pressed="false">Hechas</button>
               <button type="button" data-status="rejected" aria-pressed="false">Rechazadas</button>
               <button type="button" data-status="all" aria-pressed="false">Todas</button>
             </div>
           </div>
-          <p class="muted small">Aprobar no hace nada por sí solo: cuando el contenido esté disponible, márcalo como «Disponible» y los colaboradores lo verán.</p>
+          <p class="muted small">Los colaboradores aceptan y marcan como hechas las peticiones desde la página pública (con su token). Aquí puedes hacer lo mismo y además borrar.</p>
           <div id="msg"></div>
           <ul id="requests" class="list"></ul>
         </div>
 
         <div class="card">
           <h2>Tokens de colaboradores</h2>
+          <p class="muted small">Cada colaborador entra en la página pública con su token para aceptar, rechazar o marcar como hechas las peticiones.</p>
           <form id="token-form" class="row">
             <input id="label" class="grow" maxlength="40" placeholder="Nombre del colaborador" aria-label="Nombre del colaborador" required />
             <button type="submit">Crear token</button>

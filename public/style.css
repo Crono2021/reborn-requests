@@ -63,9 +63,9 @@ button:disabled { opacity: 0.5; cursor: default; }
 .list { list-style: none; margin: 0; padding: 0; }
 .list li { display: flex; gap: 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
 .list li:first-child { border-top: 0; }
-.list .info { flex: 1; min-width: 0; }
-.list .info .t { font-weight: 550; overflow: hidden; text-overflow: ellipsis; }
-.chip { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 550; background: var(--surface-2); color: var(--muted); }
+.list .body { flex: 1; min-width: 0; }
+.list .body .t { font-weight: 550; overflow: hidden; text-overflow: ellipsis; }
+.chip { display: inline-block; white-space: nowrap; flex-shrink: 0; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 550; background: var(--surface-2); color: var(--muted); }
 .chip.good { color: var(--good); }
 .chip.warn { color: var(--warn); }
 .chip.bad { color: var(--bad); }

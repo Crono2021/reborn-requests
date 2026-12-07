@@ -7,8 +7,8 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import { createApp } from "../src/app.ts";
-import { NEW_PER_DAY, Store } from "../src/db.ts";
+import { ASKS_PER_DAY, createApp, SEARCHES_PER_MINUTE } from "../src/app.ts";
+import { Store } from "../src/db.ts";
 import { Tmdb } from "../src/tmdb.ts";
 
 const PW = "test-admin-password-123";
@@ -64,11 +64,11 @@ interface Env {
   dir: string;
 }
 
-async function start(withKey: boolean, tmdbBase: string): Promise<Env> {
+async function start(withKey: boolean, tmdbBase: string, trustProxy = false): Promise<Env> {
   const dir = mkdtempSync(join(tmpdir(), "reborn-requests-"));
   const store = new Store(join(dir, "t.db"));
   const tmdb = new Tmdb({ apiKey: withKey ? KEY : null, apiBase: `${tmdbBase}/3`, language: "es-ES", timeoutMs: 2000 });
-  const server = createApp({ adminPassword: PW, trustProxy: false, publicDir: join(import.meta.dirname, "..", "public") }, store, tmdb);
+  const server = createApp({ adminPassword: PW, trustProxy, publicDir: join(import.meta.dirname, "..", "public") }, store, tmdb);
   return { base: await listen(server), server, store, dir };
 }
 
@@ -78,11 +78,12 @@ async function stop(e: Env) {
   rmSync(e.dir, { recursive: true, force: true });
 }
 
-async function req(base: string, method: string, path: string, opts: { auth?: string; body?: unknown } = {}) {
+async function req(base: string, method: string, path: string, opts: { auth?: string; body?: unknown; from?: string } = {}) {
   const r = await fetch(base + path, {
     method,
     headers: {
       ...(opts.auth ? { authorization: `Bearer ${opts.auth}` } : {}),
+      ...(opts.from ? { "x-forwarded-for": opts.from } : {}),
       ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
     },
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
@@ -126,125 +127,153 @@ describe("with TMDB", () => {
     assert.equal((await fetch(`${e.base}/../src/db.ts`)).status, 404);
   });
 
-  test("everything needs a valid token or admin session", async () => {
-    for (const [m, p] of [
-      ["GET", "/api/me"],
-      ["GET", "/api/requests"],
-      ["GET", "/api/search?type=movie&q=blade"],
-      ["GET", "/api/admin/requests"],
-      ["GET", "/api/admin/tokens"],
-    ] as const) {
-      assert.equal((await req(e.base, m, p, { auth: "rq_nope" })).status, 401, p);
+  test("deciding needs a collaborator token; tokens need the admin", async () => {
+    assert.equal((await req(e.base, "GET", "/api/me", { auth: "rq_nope" })).status, 401);
+    assert.equal((await req(e.base, "POST", "/api/requests/1/status", { auth: "rq_nope", body: { status: "done" } })).status, 401);
+    assert.equal((await req(e.base, "POST", "/api/requests/1/status", { body: { status: "done" } })).status, 401);
+    for (const p of ["/api/admin/requests", "/api/admin/tokens"]) {
+      assert.equal((await req(e.base, "GET", p)).status, 401, p);
+      assert.equal((await req(e.base, "GET", p, { auth: "rq_nope" })).status, 401, p);
     }
     assert.equal((await req(e.base, "POST", "/api/admin/login", { body: { password: "wrong" } })).status, 401);
+    // a collaborator token is not an admin session
+    const admin = await adminSession(e.base);
+    const c = await newToken(e.base, admin, "Colab");
+    assert.equal((await req(e.base, "GET", "/api/admin/tokens", { auth: c.token })).status, 401);
   });
 
-  test("search, request, vote and decide", async () => {
-    const admin = await adminSession(e.base);
-    const ana = await newToken(e.base, admin, "Ana");
-    const luis = await newToken(e.base, admin, "Luis");
-
-    const me = await req(e.base, "GET", "/api/me", { auth: ana.token });
-    assert.deepEqual(me.body, { label: "Ana", search: true });
-
-    const s = await req(e.base, "GET", "/api/search?type=movie&q=Blade", { auth: ana.token });
+  test("anyone searches, asks and votes; collaborators decide", async () => {
+    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true });
+    const s = await req(e.base, "GET", "/api/search?type=movie&q=Blade");
     assert.equal(s.status, 200);
     assert.equal(s.body.results.length, 2, "results without an id are dropped");
     assert.equal(s.body.results[0].poster, "https://image.tmdb.org/t/p/w342/abc.jpg");
     assert.equal(s.body.results[1].poster, null, "unsafe poster dropped");
     assert.equal(s.body.results[0].status, null);
-    await req(e.base, "GET", "/api/search?type=movie&q=blade", { auth: ana.token });
+    await req(e.base, "GET", "/api/search?type=movie&q=blade");
     assert.equal(calls.filter((c) => c === "/3/search/movie").length, 1, "second search from the cache");
-    assert.equal((await req(e.base, "GET", "/api/search?type=movie&q=a", { auth: ana.token })).status, 400);
-    assert.equal((await req(e.base, "GET", "/api/search?type=book&q=blade", { auth: ana.token })).status, 400);
+    assert.equal((await req(e.base, "GET", "/api/search?type=movie&q=a")).status, 400);
+    assert.equal((await req(e.base, "GET", "/api/search?type=book&q=blade")).status, 400);
 
-    const a = await req(e.base, "POST", "/api/requests", { auth: ana.token, body: { type: "movie", tmdb_id: 78 } });
+    const a = await req(e.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 78, nick: "  Ana  " } });
     assert.equal(a.status, 201);
     assert.equal(a.body.request.title, "Blade Runner");
     assert.equal(a.body.request.year, 1982);
-    assert.equal(a.body.request.created_by, "Ana");
+    assert.equal(a.body.request.nick, "Ana");
     assert.equal(a.body.request.votes, 1);
     const id = a.body.request.id;
-    // asking again: no new row, no second vote
-    const again = await req(e.base, "POST", "/api/requests", { auth: ana.token, body: { type: "movie", tmdb_id: 78 } });
+    // the same address again: no new row, no second vote, no TMDB lookup
+    const lookups = calls.filter((c) => c === "/3/movie/78").length;
+    const again = await req(e.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 78 } });
     assert.equal(again.status, 200);
     assert.equal(again.body.counted, false);
     assert.equal(again.body.request.votes, 1);
-    // another collaborator adds a vote, without a TMDB lookup
-    const before = calls.filter((c) => c === "/3/movie/78").length;
-    const v = await req(e.base, "POST", "/api/requests", { auth: luis.token, body: { type: "movie", tmdb_id: 78 } });
-    assert.equal(v.body.counted, true);
-    assert.equal(v.body.request.votes, 2);
-    assert.equal(calls.filter((c) => c === "/3/movie/78").length, before);
+    assert.equal(calls.filter((c) => c === "/3/movie/78").length, lookups);
 
     // invalid input
-    assert.equal((await req(e.base, "POST", "/api/requests", { auth: ana.token, body: { type: "movie", tmdb_id: 4242 } })).body.code, "not_on_tmdb");
-    assert.equal((await req(e.base, "POST", "/api/requests", { auth: ana.token, body: { type: "movie", tmdb_id: 78, season: 1 } })).status, 400);
-    assert.equal((await req(e.base, "POST", "/api/requests", { auth: ana.token, body: { type: "movie", tmdb_id: -1 } })).status, 400);
-    assert.equal((await req(e.base, "POST", "/api/requests", { auth: ana.token, body: { type: "series", tmdb_id: 1399, season: 501 } })).status, 400);
-    const bad = await fetch(`${e.base}/api/requests`, { method: "POST", headers: { authorization: `Bearer ${ana.token}` }, body: "x" });
+    assert.equal((await req(e.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 4242 } })).body.code, "not_on_tmdb");
+    assert.equal((await req(e.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 78, season: 1 } })).status, 400);
+    assert.equal((await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399, season: 501 } })).status, 400);
+    const bad = await fetch(`${e.base}/api/requests`, { method: "POST", body: "x" });
     assert.equal(bad.status, 415);
 
     // a season and the whole series are different requests
-    const s2 = await req(e.base, "POST", "/api/requests", { auth: ana.token, body: { type: "series", tmdb_id: 1399, season: 2 } });
+    const s2 = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399, season: 2 } });
     assert.equal(s2.status, 201);
     assert.equal(s2.body.request.season, 2);
     assert.equal(s2.body.request.title, "Juego de tronos");
+    assert.equal(s2.body.request.nick, null);
 
-    // search shows what is requested and whether I voted
-    const marks = await req(e.base, "GET", "/api/search?type=movie&q=blade", { auth: luis.token });
+    const marks = await req(e.base, "GET", "/api/search?type=movie&q=blade");
     assert.equal(marks.body.results[0].status, "pending");
-    assert.equal(marks.body.results[0].voted, true);
-
-    const open = await req(e.base, "GET", "/api/requests", { auth: luis.token });
+    const open = await req(e.base, "GET", "/api/requests");
     assert.equal(open.body.total, 2);
-    assert.equal(open.body.items[0].id, id, "most voted first");
-    assert.equal(open.body.items[0].voted, true);
 
-    // admin decides
-    const list = await req(e.base, "GET", "/api/admin/requests?status=pending", { auth: admin });
-    assert.equal(list.body.pending, 2);
-    assert.equal((await req(e.base, "POST", `/api/admin/requests/${id}`, { auth: admin, body: { status: "done", note: " En el catálogo " } })).status, 204);
-    assert.equal((await req(e.base, "POST", `/api/admin/requests/${id}`, { auth: admin, body: { status: "nope" } })).status, 400);
-    assert.equal((await req(e.base, "POST", "/api/admin/requests/9999", { auth: admin, body: { status: "done" } })).status, 404);
-    const done = await req(e.base, "GET", "/api/requests?status=done", { auth: ana.token });
-    assert.equal(done.body.items[0].note, "En el catálogo");
-    assert.equal((await req(e.base, "GET", "/api/requests", { auth: ana.token })).body.total, 1);
-    // closed requests take no votes
-    const closed = await req(e.base, "POST", "/api/requests", { auth: (await newToken(e.base, admin, "Eva")).token, body: { type: "movie", tmdb_id: 78 } });
+    // a collaborator accepts and then marks it done, with a note
+    const admin = await adminSession(e.base);
+    const luis = await newToken(e.base, admin, "Luis");
+    assert.deepEqual((await req(e.base, "GET", "/api/me", { auth: luis.token })).body, { label: "Luis" });
+    assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "approved" } })).status, 204);
+    let r = (await req(e.base, "GET", "/api/requests")).body.items.find((x: { id: number }) => x.id === id);
+    assert.equal(r.status, "approved");
+    assert.equal(r.handled_by, "Luis");
+    assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "done", note: " Ya está " } })).status, 204);
+    assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "nope" } })).status, 400);
+    assert.equal((await req(e.base, "POST", "/api/requests/9999/status", { auth: luis.token, body: { status: "done" } })).status, 404);
+    const done = await req(e.base, "GET", "/api/requests?status=done");
+    assert.equal(done.body.items[0].note, "Ya está");
+    assert.equal(done.body.items[0].handled_by, "Luis");
+    assert.equal((await req(e.base, "GET", "/api/requests")).body.total, 1);
+    // done requests take no votes
+    const closed = await req(e.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 78 } });
     assert.equal(closed.body.counted, false);
     assert.equal(closed.body.request.status, "done");
+    // back to pending forgets who decided
+    await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "pending" } });
+    r = (await req(e.base, "GET", "/api/requests")).body.items.find((x: { id: number }) => x.id === id);
+    assert.equal(r.handled_by, null);
 
+    // the admin sees everything, counts decisions per token, and deletes
+    const list = await req(e.base, "GET", "/api/admin/requests?status=all", { auth: admin });
+    assert.equal(list.body.total, 2);
     assert.equal((await req(e.base, "DELETE", `/api/admin/requests/${s2.body.request.id}`, { auth: admin })).status, 204);
     assert.equal((await req(e.base, "DELETE", `/api/admin/requests/${s2.body.request.id}`, { auth: admin })).status, 404);
-
-    // revoked tokens stop working; tokens list never has the secret
+    await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "rejected", note: "No" } });
     const tokens = await req(e.base, "GET", "/api/admin/tokens", { auth: admin });
-    assert.ok(!JSON.stringify(tokens.body).includes(ana.token));
-    assert.equal((await req(e.base, "POST", `/api/admin/tokens/${ana.id}/revoke`, { auth: admin })).status, 204);
-    assert.equal((await req(e.base, "GET", "/api/me", { auth: ana.token })).status, 401);
+    assert.ok(!JSON.stringify(tokens.body).includes(luis.token), "tokens are never returned");
+    assert.equal(tokens.body.tokens.find((t: { id: number }) => t.id === luis.id).handled, 1);
+    assert.equal((await req(e.base, "GET", "/api/requests?status=rejected")).body.items[0].note, "No");
 
+    // revoked tokens stop working
+    assert.equal((await req(e.base, "POST", `/api/admin/tokens/${luis.id}/revoke`, { auth: admin })).status, 204);
+    assert.equal((await req(e.base, "GET", "/api/me", { auth: luis.token })).status, 401);
+    assert.equal((await req(e.base, "POST", `/api/requests/${id}/status`, { auth: luis.token, body: { status: "done" } })).status, 401);
     // logout ends the admin session
     assert.equal((await req(e.base, "POST", "/api/admin/logout", { auth: admin })).status, 204);
     assert.equal((await req(e.base, "GET", "/api/admin/tokens", { auth: admin })).status, 401);
   });
+});
 
-  test("new requests per collaborator and day are limited", async () => {
-    const admin = await adminSession(e.base);
-    const t = await newToken(e.base, admin, "Limitado");
-    for (let i = 0; i < NEW_PER_DAY; i++) {
-      const r = await req(e.base, "POST", "/api/requests", { auth: t.token, body: { type: "movie", tmdb_id: 1000 + i } });
-      assert.equal(r.status, 201, `request ${i}`);
+describe("limits per address", () => {
+  let e: Env;
+  before(async () => (e = await start(true, fakeBase)));
+  after(() => stop(e));
+
+  test("searches and asks are limited", async () => {
+    for (let i = 0; i < SEARCHES_PER_MINUTE; i++) {
+      assert.equal((await req(e.base, "GET", `/api/search?type=movie&q=nada${i}`)).status, 200);
     }
-    const r = await req(e.base, "POST", "/api/requests", { auth: t.token, body: { type: "movie", tmdb_id: 1500 } });
-    assert.equal(r.status, 429);
-    // voting on someone else's request still works
-    const other = await newToken(e.base, admin, "Otro");
-    assert.equal((await req(e.base, "POST", "/api/requests", { auth: other.token, body: { type: "movie", tmdb_id: 1600 } })).status, 201);
-    const v = await req(e.base, "POST", "/api/requests", { auth: t.token, body: { type: "movie", tmdb_id: 1600 } });
-    assert.equal(v.status, 200);
-    assert.equal(v.body.counted, true);
-    assert.equal(v.body.request.votes, 2);
+    const s = await req(e.base, "GET", "/api/search?type=movie&q=otra");
+    assert.equal(s.status, 429);
+    assert.equal(s.body.code, "rate_limited");
+    for (let i = 0; i < ASKS_PER_DAY; i++) {
+      assert.equal((await req(e.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 1000 + i } })).status, 201);
+    }
+    assert.equal((await req(e.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 1500 } })).status, 429);
+  });
+});
+
+describe("votes", () => {
+  let e: Env;
+  before(async () => (e = await start(true, fakeBase, true)));
+  after(() => stop(e));
+
+  test("one vote per address and title; most voted first", async () => {
+    const ask = (from: string, tmdb_id: number) => req(e.base, "POST", "/api/requests", { from, body: { type: "movie", tmdb_id } });
+    assert.equal((await ask("10.0.0.1", 78)).body.request.votes, 1);
+    assert.equal((await ask("10.0.0.2", 335984)).body.request.votes, 1);
+    for (const ip of ["10.0.0.2", "10.0.0.3", "10.0.0.3"]) await ask(ip, 78);
+    const list = (await req(e.base, "GET", "/api/requests")).body.items;
+    assert.deepEqual(
+      list.map((x: { tmdb_id: number; votes: number }) => [x.tmdb_id, x.votes]),
+      [
+        [78, 3],
+        [335984, 1],
+      ],
+    );
+    // the proxy's own address (rightmost) is what counts, not a spoofed left entry
+    const spoof = await req(e.base, "POST", "/api/requests", { from: "1.2.3.4, 10.0.0.3", body: { type: "movie", tmdb_id: 78 } });
+    assert.equal(spoof.body.counted, false);
   });
 });
 
@@ -255,20 +284,19 @@ describe("without TMDB", () => {
 
   test("requests go by id and search is off", async () => {
     const n = calls.length;
-    const admin = await adminSession(e.base);
-    const t = await newToken(e.base, admin, "Sin clave");
-    assert.equal((await req(e.base, "GET", "/api/me", { auth: t.token })).body.search, false);
-    assert.equal((await req(e.base, "GET", "/api/search?type=movie&q=blade", { auth: t.token })).body.code, "no_search");
-    const r = await req(e.base, "POST", "/api/requests", { auth: t.token, body: { type: "series", tmdb_id: 1399 } });
+    assert.equal((await req(e.base, "GET", "/api/info")).body.search, false);
+    assert.equal((await req(e.base, "GET", "/api/search?type=movie&q=blade")).body.code, "no_search");
+    const r = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399 } });
     assert.equal(r.status, 201);
     assert.equal(r.body.request.title, null);
     assert.equal(calls.length, n, "no TMDB calls");
   });
 
-  test("failed logins are throttled per address", async () => {
+  test("failed logins and tokens are throttled per address", async () => {
     let last = 0;
     for (let i = 0; i < 12; i++) last = (await req(e.base, "POST", "/api/admin/login", { body: { password: "nope" } })).status;
     assert.equal(last, 429);
     assert.equal((await req(e.base, "POST", "/api/admin/login", { body: { password: PW } })).status, 429);
+    assert.equal((await req(e.base, "GET", "/api/me", { auth: "rq_x" })).status, 429);
   });
 });

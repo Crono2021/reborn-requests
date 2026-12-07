@@ -27,8 +27,8 @@ function logout() {
 }
 
 const ACTIONS = [
-  ["approved", "Aprobar", ""],
-  ["done", "Disponible", "outline"],
+  ["approved", "Aceptar", ""],
+  ["done", "Hecha", "outline"],
   ["rejected", "Rechazar", "outline"],
   ["pending", "A pendiente", "secondary"],
 ];
@@ -77,7 +77,7 @@ async function loadRequests() {
               poster(x.poster, true),
               el(
                 "div",
-                { class: "info" },
+                { class: "body" },
                 el("div", { class: "t" }, titleOf(x)),
                 el(
                   "div",
@@ -85,7 +85,8 @@ async function loadRequests() {
                   what(x),
                   ` · TMDB ${x.tmdb_id} · `,
                   tmdbLink(x),
-                  x.created_by ? ` · ${x.created_by}` : "",
+                  x.nick ? ` · pedida por ${x.nick}` : "",
+                  x.handled_by && x.status !== "pending" ? ` · decidida por ${x.handled_by}` : "",
                   ` · ${date(x.created_at)}`,
                 ),
                 x.note ? el("div", { class: "small" }, x.note) : null,
@@ -119,12 +120,12 @@ async function loadTokens() {
               {},
               el(
                 "div",
-                { class: "info" },
+                { class: "body" },
                 el("div", { class: "t" }, t.label),
                 el(
                   "div",
                   { class: "muted small" },
-                  `Creado ${date(t.created_at)} · ${t.last_used_at ? `último uso ${date(t.last_used_at)}` : "sin usar"} · ${t.requests} peticiones`,
+                  `Creado ${date(t.created_at)} · ${t.last_used_at ? `último uso ${date(t.last_used_at)}` : "sin usar"} · ${t.handled} peticiones decididas`,
                 ),
               ),
               t.revoked ? chip("Revocado", "bad") : revoke,

@@ -5,15 +5,18 @@ Es **independiente del coordinador**: no comparte código, datos ni red con él,
 y nunca lo contacta. Se despliega aparte (pensada para
 `https://reborn-peticiones.duckdns.org`).
 
-- **Colaboradores** (`/`): entran con un token propio de esta web (`rq_…`),
-  buscan en TMDB o pegan el enlace de TMDB, piden una película, una serie
-  completa o una temporada, y votan lo que ya han pedido otros.
-- **Administración** (`/admin`): con la contraseña de `ADMIN_PASSWORD`. Desde
-  ahí se crean y revocan tokens y se marca cada petición como aprobada,
-  disponible o rechazada, con una nota opcional que ven los colaboradores.
+- **Cualquiera** (`/`), sin cuenta: busca en TMDB o pega el enlace de TMDB,
+  pide una película, una serie completa o una temporada (con un apodo
+  opcional) y vota lo que ya han pedido otros.
+- **Colaboradores**: en la misma página entran con un token propio de esta
+  web (`rq_…`) y aceptan, rechazan o marcan como hechas las peticiones, con
+  una nota opcional. Queda a la vista quién lo decidió.
+- **Administración** (`/admin`): con la contraseña de `ADMIN_PASSWORD`. Crea y
+  revoca los tokens de los colaboradores y puede hacer lo mismo que ellos con
+  las peticiones, además de borrarlas.
 
-Pedir algo no crea nada en el coordinador. Cuando el contenido esté
-disponible, el administrador lo marca a mano.
+Pedir algo no crea nada en el coordinador: «hecha» lo marca un colaborador
+a mano.
 
 ## Requisitos
 
@@ -40,17 +43,20 @@ ADMIN_PASSWORD=una-contraseña-larga npm start   # http://127.0.0.1:8090
 
 ## Límites y seguridad
 
-- Tokens aleatorios de 256 bits; en la base solo se guarda su SHA-256. El
-  token se muestra una única vez al crearlo.
+- Cada dirección puede hacer 10 peticiones o votos al día y 20 búsquedas por
+  minuto (con caché de 10 min). Solo cuenta un voto por dirección, título y
+  día. Hay un máximo de 2000 peticiones pendientes. Estos contadores viven
+  solo en memoria: **no se guarda ninguna IP**.
+- Los tokens son aleatorios de 256 bits; en la base solo se guarda su
+  SHA-256 y se muestran una única vez al crearlos.
 - La sesión de administración vive en memoria (12 h). No se usan cookies,
   así que no hay CSRF.
-- 10 intentos fallidos de token o contraseña por dirección cada 15 min; luego
-  responde 429.
-- Cada colaborador puede crear 10 títulos nuevos al día; votar no tiene
-  límite (un voto por petición). Hay 30 búsquedas por minuto, con caché de
-  10 min. Se admiten hasta 2000 peticiones pendientes.
-- No se guarda ninguna IP. La CSP es estricta (`script-src 'self'`) y todo
-  el texto se pinta con `textContent`.
+- Tras 10 intentos fallidos de token o contraseña, la dirección queda
+  bloqueada 15 min (responde 429).
+- La CSP es estricta (`script-src 'self'`) y todo el texto se pinta con
+  `textContent`.
+- Detrás de Caddy hay que poner `TRUST_PROXY=1` para que los límites se
+  apliquen a la dirección real de cada visitante y no a la del proxy.
 
 ## Despliegue en la VPS (systemd + Caddy)
 
