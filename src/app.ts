@@ -10,8 +10,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
-import { checkTarget, InvalidError, NotFoundError, STATUSES, type Info, type Kind, type RequestRow, type Status, Store } from "./db.ts";
-import { posterUrl, Tmdb, TmdbNotFound } from "./tmdb.ts";
+import { checkTarget, type Target, InvalidError, NotFoundError, STATUSES, type Info, type Kind, type RequestRow, type Status, Store } from "./db.ts";
+import { posterUrl, type Season, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
 export interface Config {
   adminPassword: string;
@@ -21,14 +21,15 @@ export interface Config {
 
 const BODY_MAX = 4 * 1024;
 const SESSION_TTL_MS = 12 * 3600_000;
-/** TMDB searches per minute and address. */
-export const SEARCHES_PER_MINUTE = 20;
+/** TMDB searches (and season lists) per minute and address: enough to type with autocomplete. */
+export const SEARCHES_PER_MINUTE = 60;
 /** Requests and votes per day and address. */
 export const ASKS_PER_DAY = 10;
 /** Distinct (address, title) votes remembered per day; past it no more votes count. */
 const VOTES_SEEN_MAX = 200_000;
 const SEARCH_TTL_MS = 10 * 60_000;
 const SEARCH_CACHE_MAX = 2000;
+const SEASONS_TTL_MS = 60 * 60_000;
 const TMDB_SLOTS = 2;
 /** Failed logins/tokens per address and window before answering 429. */
 const AUTH_FAILURES = 10;
@@ -134,6 +135,7 @@ function view(r: RequestRow) {
     type: r.kind,
     tmdb_id: r.tmdb_id,
     season: r.season,
+    episode: r.episode,
     status: r.status,
     votes: r.votes,
     nick: r.nick,
@@ -164,7 +166,22 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
     return true;
   };
   const cache = new Map<string, { at: number; hits: Awaited<ReturnType<Tmdb["search"]>> }>();
+  const seasonsCache = new Map<number, { at: number; seasons: Season[] }>();
   let tmdbBusy = 0;
+  /** Runs one TMDB call, at most TMDB_SLOTS at once (the page cannot pile them up). */
+  const tmdbCall = async <T>(f: () => Promise<T>): Promise<T> => {
+    if (tmdbBusy >= TMDB_SLOTS) throw new HttpError(503, "busy", "busy; try again");
+    tmdbBusy++;
+    try {
+      return await f();
+    } catch (e) {
+      if (e instanceof TmdbNotFound) throw new HttpError(404, "not_on_tmdb", "that title is not on TMDB");
+      console.warn("TMDB call failed:", (e as Error).message);
+      throw new HttpError(502, "tmdb", "TMDB failed; try again later");
+    } finally {
+      tmdbBusy--;
+    }
+  };
   const files = new Map<string, Buffer>();
   for (const [, [f]] of Object.entries(STATIC)) files.set(f, readFileSync(join(cfg.publicDir, f)));
 
@@ -239,16 +256,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
       const key = `${kind}:${q.toLowerCase()}`;
       let c = cache.get(key);
       if (!c || Date.now() - c.at > SEARCH_TTL_MS) {
-        if (tmdbBusy >= TMDB_SLOTS) throw new HttpError(503, "busy", "busy; try again");
-        tmdbBusy++;
-        try {
-          c = { at: Date.now(), hits: await tmdb.search(kind, q) };
-        } catch (e) {
-          console.warn("TMDB search failed:", (e as Error).message);
-          throw new HttpError(502, "tmdb", "title search failed; try again later");
-        } finally {
-          tmdbBusy--;
-        }
+        c = { at: Date.now(), hits: await tmdbCall(() => tmdb.search(kind, q)) };
         if (cache.size >= SEARCH_CACHE_MAX) cache.clear();
         cache.set(key, c);
       }
@@ -264,6 +272,19 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
         })),
       });
     }
+    const tv = path.match(/^\/api\/tv\/(\d+)\/seasons$/);
+    if (tv && m === "GET") {
+      if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
+      if (!tmdb.enabled) throw new HttpError(503, "no_search", "title search is not available");
+      const id = parseId(tv[1]);
+      let c = seasonsCache.get(id);
+      if (!c || Date.now() - c.at > SEASONS_TTL_MS) {
+        c = { at: Date.now(), seasons: await tmdbCall(() => tmdb.seasons(id)) };
+        if (seasonsCache.size >= SEARCH_CACHE_MAX) seasonsCache.clear();
+        seasonsCache.set(id, c);
+      }
+      return send(res, 200, { seasons: c.seasons });
+    }
     if (path === "/api/requests" && m === "GET") {
       const which = url.searchParams.get("status") ?? "open";
       const statuses: Status[] = which === "done" ? ["done"] : which === "rejected" ? ["rejected"] : ["pending", "approved"];
@@ -277,13 +298,17 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
       const b = await readJson(req);
       const kind = parseKind(b.type);
       const tmdbId = Number(b.tmdb_id);
-      const season = b.season === undefined || b.season === null || b.season === "" ? null : Number(b.season);
-      checkTarget(kind, tmdbId, season);
+      const num = (v: unknown) => (v === undefined || v === null || v === "" ? null : Number(v));
+      const target: Target = { kind, tmdbId, season: num(b.season), episode: num(b.episode) };
+      checkTarget(target);
       // known titles need no TMDB lookup
-      const known = store.findRequest(kind, tmdbId, season) ?? store.findRequest(kind, tmdbId, null);
+      const known =
+        store.findRequest(target) ??
+        store.findRequest({ ...target, episode: null }) ??
+        store.findRequest({ ...target, season: null, episode: null });
       const info = known?.title ? { title: known.title, year: known.year, poster_path: known.poster_path } : await infoFor(kind, tmdbId);
-      const vote = firstVote(ip, `${kind}:${tmdbId}:${season ?? -1}`);
-      const r = store.submit(kind, tmdbId, season, typeof b.nick === "string" ? b.nick : null, info, vote);
+      const vote = firstVote(ip, `${kind}:${tmdbId}:${target.season ?? -1}:${target.episode ?? -1}`);
+      const r = store.submit(target, typeof b.nick === "string" ? b.nick : null, info, vote);
       return send(res, r.created ? 201 : 200, { request: view(r.request), created: r.created, counted: r.counted });
     }
 

@@ -25,29 +25,50 @@
             <button type="button" data-kind="series" aria-pressed="false">Series</button>
           </div>
         </div>
-        <form id="search-form" class="row hidden">
-          <input id="q" class="grow" maxlength="100" placeholder="Buscar por título, p. ej. Blade Runner" aria-label="Buscar por título" />
-          <button type="submit">Buscar</button>
-        </form>
+        <div id="search-box" class="ac hidden">
+          <input id="q" maxlength="100" placeholder="Escribe un título, p. ej. Blade Runner" aria-label="Buscar por título" autocomplete="off" role="combobox" aria-autocomplete="list" aria-controls="suggest" aria-expanded="false" />
+          <ul id="suggest" class="suggest hidden" role="listbox"></ul>
+        </div>
         <form id="link-form" class="hidden">
           <p class="muted small">Pega el enlace de la película o serie en TMDB (themoviedb.org) o su número.</p>
-          <div class="row">
-            <input id="link" class="grow" maxlength="200" placeholder="https://www.themoviedb.org/movie/78" aria-label="Enlace o id de TMDB" />
-            <button type="submit">Pedir</button>
+          <input id="link" maxlength="200" placeholder="https://www.themoviedb.org/movie/78" aria-label="Enlace o id de TMDB" />
+          <div id="manual-series" class="row mt hidden">
+            <div class="narrow">
+              <label for="m-season">Temporada (vacío = serie completa)</label>
+              <input id="m-season" inputmode="numeric" maxlength="3" />
+            </div>
+            <div class="narrow">
+              <label for="m-episode">Capítulo (vacío = toda la temporada)</label>
+              <input id="m-episode" inputmode="numeric" maxlength="4" />
+            </div>
           </div>
+          <button type="submit" class="mt">Pedir</button>
         </form>
-        <div class="row mt">
-          <div class="grow">
-            <label for="nick">Tu nombre o apodo (opcional, se muestra en la lista)</label>
-            <input id="nick" maxlength="32" autocomplete="nickname" />
-          </div>
-          <div id="season-box" class="hidden narrow">
-            <label for="season">Temporada (vacío = serie completa)</label>
-            <input id="season" inputmode="numeric" maxlength="3" />
+
+        <div id="pick" class="pick hidden">
+          <div id="pick-poster"></div>
+          <div class="pick-body">
+            <div class="row"><div id="pick-title" class="t grow"></div><button id="pick-close" type="button" class="secondary" aria-label="Cerrar">✕</button></div>
+            <div id="pick-status"></div>
+            <div id="pick-series" class="row mt hidden">
+              <div class="narrow">
+                <label for="season-sel">Qué quieres</label>
+                <select id="season-sel"></select>
+              </div>
+              <div id="episode-box" class="narrow hidden">
+                <label for="episode-sel">Capítulo</label>
+                <select id="episode-sel"></select>
+              </div>
+            </div>
+            <button id="pick-ask" type="button" class="mt">Pedir</button>
           </div>
         </div>
+
+        <div class="mt">
+          <label for="nick">Tu nombre o apodo (opcional, se muestra en la lista)</label>
+          <input id="nick" maxlength="32" autocomplete="nickname" />
+        </div>
         <div id="msg"></div>
-        <div id="results" class="grid"></div>
       </div>
 
       <div class="card">

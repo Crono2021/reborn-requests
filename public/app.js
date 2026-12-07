@@ -1,5 +1,7 @@
-// Public page: anyone searches TMDB (or pastes a link), asks and votes.
-// With a collaborator token, each request also gets Accept / Done / Reject.
+// Public page: anyone finds a title (autocomplete over TMDB, or a pasted TMDB
+// link when the server has no key), picks the film, a whole series, a season
+// or one episode, and asks; and votes on what others asked for. With a
+// collaborator token, each request also gets Accept / Done / Reject.
 import { ApiError, call, chip, el, notice, poster, statusChip, titleOf, tmdbLink, what } from "./common.js";
 
 const TOKEN_KEY = "reborn.requests.token";
@@ -9,7 +11,8 @@ let token = localStorage.getItem(TOKEN_KEY) ?? "";
 let me = null;
 let kind = "movie";
 let listKind = "open";
-let lastQuery = "";
+/** The title being asked for: { kind, tmdb_id, title, year, poster, status, seasons }. */
+let picked = null;
 
 const ERRORS = {
   rate_limited: "Has llegado al límite por ahora. Inténtalo más tarde.",
@@ -56,12 +59,8 @@ async function checkToken() {
 
 // ───── asking ─────
 
-function typedSeason() {
-  const v = $("season").value.trim();
-  return kind === "series" && v !== "" ? Number(v) : null;
-}
-
-async function ask(k, id, season, button) {
+/** Sends a request; returns the answer, or null after showing the error. */
+async function ask(k, id, season, episode, button) {
   if (button) button.disabled = true;
   try {
     const nick = $("nick").value.trim();
@@ -70,7 +69,7 @@ async function ask(k, id, season, button) {
     } catch {
       /* ignore */
     }
-    const r = await call("POST", "/api/requests", { body: { type: k, tmdb_id: id, season, nick: nick || undefined } });
+    const r = await call("POST", "/api/requests", { body: { type: k, tmdb_id: id, season, episode, nick: nick || undefined } });
     const s = r.request.status;
     const text = r.created
       ? "¡Petición enviada!"
@@ -79,52 +78,135 @@ async function ask(k, id, season, button) {
         : s === "rejected"
           ? "Esa petición no se aceptó."
           : r.counted
-            ? "Voto añadido."
+            ? "Voto añadido a una petición que ya existía."
             : "Ya la habías votado hoy.";
     notice($("msg"), text, true);
-    if (lastQuery) await search(lastQuery, false);
     loadList();
-    return true;
+    return r;
   } catch (e) {
     notice($("msg"), errText(e), false);
-    return false;
+    return null;
   } finally {
     if (button) button.disabled = false;
   }
 }
 
-function hitAction(h) {
-  if (h.status === "done") return chip("Hecha", "good");
-  if (h.status === "rejected") return chip("No aceptada", "bad");
-  const season = typedSeason();
-  const label = season !== null ? `Pedir T${season}` : h.status ? "Votar" : "Pedir";
-  const b = el("button", { type: "button", class: h.status && season === null ? "outline" : "" }, label);
-  b.addEventListener("click", () => ask(kind, h.tmdb_id, typedSeason(), b));
-  return b;
+// ───── autocomplete ─────
+
+let suggestions = [];
+let active = -1;
+let typingTimer = 0;
+let seq = 0;
+
+function closeSuggest() {
+  $("suggest").classList.add("hidden");
+  $("q").setAttribute("aria-expanded", "false");
+  active = -1;
 }
 
-async function search(q, clear = true) {
-  if (clear) notice($("msg"), "");
+function renderSuggest() {
+  const box = $("suggest");
+  if (suggestions.length === 0) {
+    box.replaceChildren(el("li", { class: "muted empty" }, "Sin resultados."));
+  } else {
+    box.replaceChildren(
+      ...suggestions.map((h, i) => {
+        const li = el(
+          "li",
+          { role: "option", id: `opt-${i}`, "aria-selected": String(i === active), class: i === active ? "active" : "" },
+          poster(h.poster, true),
+          el(
+            "div",
+            { class: "s-body" },
+            el("div", { class: "t" }, h.title, h.year ? el("span", { class: "muted" }, ` (${h.year})`) : null),
+            h.original_title && h.original_title !== h.title ? el("div", { class: "muted small" }, h.original_title) : null,
+          ),
+          h.status ? statusChip(h.status) : null,
+        );
+        li.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          choose(h);
+        });
+        return li;
+      }),
+    );
+  }
+  box.classList.remove("hidden");
+  $("q").setAttribute("aria-expanded", "true");
+  if (active >= 0) $("q").setAttribute("aria-activedescendant", `opt-${active}`);
+  else $("q").removeAttribute("aria-activedescendant");
+}
+
+async function suggest(q) {
+  const mine = ++seq;
   try {
     const r = await call("GET", `/api/search?${new URLSearchParams({ type: kind, q })}`);
-    lastQuery = q;
-    $("results").replaceChildren(
-      ...(r.results.length === 0
-        ? [el("p", { class: "muted" }, "Sin resultados.")]
-        : r.results.map((h) =>
-            el(
-              "div",
-              { class: "hit" },
-              poster(h.poster),
-              el("div", { class: "t" }, h.title, h.year ? el("span", { class: "muted" }, ` (${h.year})`) : null),
-              h.status && h.status !== "done" && h.status !== "rejected" ? statusChip(h.status) : null,
-              el("div", { class: "actions" }, hitAction(h)),
-            ),
-          )),
-    );
+    if (mine !== seq) return; // a newer keystroke won
+    suggestions = r.results.slice(0, 10);
+    active = -1;
+    renderSuggest();
   } catch (e) {
-    notice($("msg"), errText(e), false);
+    if (mine === seq) {
+      closeSuggest();
+      notice($("msg"), errText(e), false);
+    }
   }
+}
+
+// ───── picked title ─────
+
+const opt = (value, text) => el("option", { value }, text);
+
+function fillEpisodes() {
+  const s = $("season-sel").value;
+  const season = picked?.seasons?.find((x) => String(x.season) === s);
+  $("episode-box").classList.toggle("hidden", !season || season.episodes === 0);
+  if (!season) return;
+  $("episode-sel").replaceChildren(
+    opt("", "Toda la temporada"),
+    ...Array.from({ length: season.episodes }, (_, i) => opt(String(i + 1), `Capítulo ${i + 1}`)),
+  );
+}
+
+async function choose(h) {
+  closeSuggest();
+  $("q").value = "";
+  notice($("msg"), "");
+  picked = { kind, ...h, seasons: null };
+  $("pick-poster").replaceChildren(poster(h.poster, false, h.title));
+  $("pick-title").replaceChildren(el("span", {}, h.title, h.year ? el("span", { class: "muted" }, ` (${h.year})`) : null));
+  $("pick-status").replaceChildren(
+    h.status === "done"
+      ? chip("Ya está hecha", "good")
+      : h.status === "rejected"
+        ? chip("Se pidió y no se aceptó", "bad")
+        : h.status
+          ? chip("Ya está pedida: tu petición suma un voto", "info")
+          : "",
+  );
+  $("pick-series").classList.toggle("hidden", kind !== "series");
+  $("pick").classList.remove("hidden");
+  if (kind === "series") {
+    $("season-sel").replaceChildren(opt("", "La serie completa"));
+    $("episode-box").classList.add("hidden");
+    try {
+      const r = await call("GET", `/api/tv/${h.tmdb_id}/seasons`);
+      if (picked?.tmdb_id !== h.tmdb_id) return;
+      picked.seasons = r.seasons;
+      $("season-sel").replaceChildren(
+        opt("", "La serie completa"),
+        ...r.seasons.map((s) => opt(String(s.season), `${s.season === 0 ? "Especiales" : `Temporada ${s.season}`}${s.episodes ? ` (${s.episodes} cap.)` : ""}`)),
+      );
+    } catch (e) {
+      notice($("msg"), errText(e), false);
+    }
+  }
+  $("pick-ask").focus();
+}
+
+function closePick() {
+  picked = null;
+  $("pick").classList.add("hidden");
 }
 
 // ───── list ─────
@@ -156,8 +238,11 @@ async function decide(x, status) {
 function item(x) {
   const open = x.status === "pending" || x.status === "approved";
   const vote = open ? el("button", { type: "button", class: "outline", title: "Votar" }, `▲ ${x.votes}`) : chip(`▲ ${x.votes}`);
-  if (open) vote.addEventListener("click", () => ask(x.type, x.tmdb_id, x.season, vote));
-  const by = [x.nick ? `pedida por ${x.nick}` : null, x.handled_by && x.status !== "pending" ? `${x.status === "approved" ? "aceptada" : x.status === "done" ? "hecha" : "rechazada"} por ${x.handled_by}` : null].filter(Boolean);
+  if (open) vote.addEventListener("click", () => ask(x.type, x.tmdb_id, x.season, x.episode, vote));
+  const by = [
+    x.nick ? `pedida por ${x.nick}` : null,
+    x.handled_by && x.status !== "pending" ? `${x.status === "approved" ? "aceptada" : x.status === "done" ? "hecha" : "rechazada"} por ${x.handled_by}` : null,
+  ].filter(Boolean);
   const actions = me
     ? el(
         "div",
@@ -169,16 +254,10 @@ function item(x) {
         }),
       )
     : null;
-  const name = x.title ?? `TMDB ${x.tmdb_id}`;
   return el(
     "div",
     { class: "hit" },
-    el(
-      "div",
-      { class: "cover" },
-      poster(x.poster, false, name),
-      el("div", { class: "badge" }, statusChip(x.status)),
-    ),
+    el("div", { class: "cover" }, poster(x.poster, false, x.title ?? `TMDB ${x.tmdb_id}`), el("div", { class: "badge" }, statusChip(x.status))),
     el("div", { class: "t" }, titleOf(x)),
     el("div", { class: "muted small" }, what(x), ...by.map((b) => el("div", {}, b))),
     x.note ? el("div", { class: "small note" }, x.note) : null,
@@ -212,6 +291,9 @@ function parseTmdb(text) {
   return null;
 }
 
+const digits = (input, max) => input.addEventListener("input", () => (input.value = input.value.replace(/\D/g, "").slice(0, max)));
+const numOrNull = (v) => (v.trim() === "" ? null : Number(v));
+
 // ───── wiring ─────
 
 $("nick").value = localStorage.getItem(NICK_KEY) ?? "";
@@ -228,34 +310,78 @@ for (const b of document.querySelectorAll("[data-kind]")) {
   b.addEventListener("click", () => {
     kind = b.dataset.kind;
     for (const o of document.querySelectorAll("[data-kind]")) o.setAttribute("aria-pressed", String(o === b));
-    $("season-box").classList.toggle("hidden", kind !== "series");
-    $("season").value = "";
-    $("results").replaceChildren();
-    lastQuery = "";
+    $("manual-series").classList.toggle("hidden", kind !== "series");
+    $("q").placeholder = kind === "series" ? "Escribe el nombre de la serie" : "Escribe un título, p. ej. Blade Runner";
+    closePick();
+    closeSuggest();
+    suggestions = [];
+    if ($("q").value.trim().length >= 2) suggest($("q").value.trim());
     notice($("msg"), "");
   });
 }
 for (const b of document.querySelectorAll("[data-list]")) b.addEventListener("click", () => selectList(b.dataset.list));
-$("season").addEventListener("input", () => {
-  $("season").value = $("season").value.replace(/\D/g, "").slice(0, 3);
-  if (lastQuery) search(lastQuery, false);
-});
-$("search-form").addEventListener("submit", (e) => {
-  e.preventDefault();
+
+$("q").addEventListener("input", () => {
+  clearTimeout(typingTimer);
   const q = $("q").value.trim();
-  if (q.length >= 2) search(q);
+  if (q.length < 2) {
+    seq++;
+    return closeSuggest();
+  }
+  typingTimer = setTimeout(() => suggest(q), 250);
 });
+$("q").addEventListener("keydown", (e) => {
+  const openList = !$("suggest").classList.contains("hidden") && suggestions.length > 0;
+  if (e.key === "ArrowDown" && openList) {
+    e.preventDefault();
+    active = (active + 1) % suggestions.length;
+    renderSuggest();
+  } else if (e.key === "ArrowUp" && openList) {
+    e.preventDefault();
+    active = (active - 1 + suggestions.length) % suggestions.length;
+    renderSuggest();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    if (openList) choose(suggestions[Math.max(active, 0)]);
+  } else if (e.key === "Escape") closeSuggest();
+});
+$("q").addEventListener("blur", () => setTimeout(closeSuggest, 100));
+$("q").addEventListener("focus", () => {
+  if (suggestions.length && $("q").value.trim().length >= 2) renderSuggest();
+});
+
+$("season-sel").addEventListener("change", fillEpisodes);
+$("pick-close").addEventListener("click", closePick);
+$("pick-ask").addEventListener("click", async () => {
+  if (!picked) return;
+  const season = picked.kind === "series" ? numOrNull($("season-sel").value) : null;
+  const episode = season !== null && !$("episode-box").classList.contains("hidden") ? numOrNull($("episode-sel").value) : null;
+  const r = await ask(picked.kind, picked.tmdb_id, season, episode, $("pick-ask"));
+  if (r) closePick();
+});
+
+digits($("m-season"), 3);
+digits($("m-episode"), 4);
 $("link-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const p = parseTmdb($("link").value);
   if (!p) return notice($("msg"), "No es un enlace ni un id de TMDB válido.", false);
   const k = p.kind ?? kind;
-  if (await ask(k, p.id, k === "series" ? typedSeason() : null)) $("link").value = "";
+  const season = k === "series" ? numOrNull($("m-season").value) : null;
+  if (k === "series" && season === null && $("m-episode").value.trim()) {
+    return notice($("msg"), "Para pedir un capítulo indica también la temporada.", false);
+  }
+  const episode = season !== null ? numOrNull($("m-episode").value) : null;
+  if (await ask(k, p.id, season, episode)) {
+    $("link").value = "";
+    $("m-season").value = "";
+    $("m-episode").value = "";
+  }
 });
 
 call("GET", "/api/info")
   .then((i) => {
-    $("search-form").classList.toggle("hidden", !i.search);
+    $("search-box").classList.toggle("hidden", !i.search);
     $("link-form").classList.toggle("hidden", i.search);
   })
   .catch(() => $("link-form").classList.remove("hidden"));

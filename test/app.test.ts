@@ -44,7 +44,16 @@ function fakeTmdb(): Server {
       case "/3/movie/335984":
         return json(200, { title: "Blade Runner 2049", release_date: "2017-10-04" });
       case "/3/tv/1399":
-        return json(200, { name: "Juego de tronos", first_air_date: "2011-04-17" });
+        return json(200, {
+          name: "Juego de tronos",
+          first_air_date: "2011-04-17",
+          seasons: [
+            { season_number: 0, name: "Especiales", episode_count: 3 },
+            { season_number: 1, name: "Temporada 1", episode_count: 10 },
+            { season_number: 2, name: "Temporada 2", episode_count: 10 },
+            { season_number: -4, episode_count: 1 },
+          ],
+        });
       default:
         if (/^\/3\/movie\/\d+$/.test(u.pathname) && Number(u.pathname.split("/")[3]) >= 1000 && Number(u.pathname.split("/")[3]) < 2000) {
           return json(200, { title: `Película ${u.pathname.split("/")[3]}` });
@@ -231,6 +240,63 @@ describe("with TMDB", () => {
     // logout ends the admin session
     assert.equal((await req(e.base, "POST", "/api/admin/logout", { auth: admin })).status, 204);
     assert.equal((await req(e.base, "GET", "/api/admin/tokens", { auth: admin })).status, 401);
+  });
+});
+
+describe("seasons and episodes", () => {
+  let e: Env;
+  before(async () => (e = await start(true, fakeBase, true)));
+  after(() => stop(e));
+
+  test("a series lists its seasons; a season and an episode are requests of their own", async () => {
+    const s = await req(e.base, "GET", "/api/tv/1399/seasons");
+    assert.equal(s.status, 200);
+    assert.deepEqual(
+      s.body.seasons.map((x: { season: number; episodes: number }) => [x.season, x.episodes]),
+      [
+        [1, 10],
+        [2, 10],
+        [0, 3],
+      ],
+      "bad seasons dropped, specials last",
+    );
+    const before = calls.filter((c) => c === "/3/tv/1399").length;
+    await req(e.base, "GET", "/api/tv/1399/seasons");
+    assert.equal(calls.filter((c) => c === "/3/tv/1399").length, before, "seasons from the cache");
+    assert.equal((await req(e.base, "GET", "/api/tv/4242/seasons")).body.code, "not_on_tmdb");
+
+    // an episode needs a season, and films have neither
+    const bad = [
+      { type: "series", tmdb_id: 1399, episode: 3 },
+      { type: "series", tmdb_id: 1399, season: 1, episode: 0 },
+      { type: "series", tmdb_id: 1399, season: 1, episode: 5001 },
+      { type: "movie", tmdb_id: 78, season: 1, episode: 1 },
+    ];
+    for (const [i, body] of bad.entries()) {
+      assert.equal((await req(e.base, "POST", "/api/requests", { body, from: `10.1.0.${i}` })).status, 400, JSON.stringify(body));
+    }
+
+    const whole = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399 }, from: "10.2.0.1" });
+    const season = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399, season: 1 }, from: "10.2.0.1" });
+    const ep = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399, season: 1, episode: 5 }, from: "10.2.0.1" });
+    const ep6 = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399, season: 1, episode: 6 }, from: "10.2.0.1" });
+    for (const r of [whole, season, ep, ep6]) assert.equal(r.status, 201);
+    assert.equal(new Set([whole, season, ep, ep6].map((r) => r.body.request.id)).size, 4);
+    assert.equal(ep.body.request.season, 1);
+    assert.equal(ep.body.request.episode, 5);
+    assert.equal(ep.body.request.title, "Juego de tronos");
+    assert.equal(season.body.request.episode, null);
+    assert.equal(whole.body.request.season, null);
+
+    // someone else votes the episode: one more vote on that row only
+    const vote = await req(e.base, "POST", "/api/requests", { body: { type: "series", tmdb_id: 1399, season: 1, episode: 5 }, from: "10.2.0.2" });
+    assert.equal(vote.status, 200);
+    assert.equal(vote.body.counted, true);
+    assert.equal(vote.body.request.id, ep.body.request.id);
+    assert.equal(vote.body.request.votes, 2);
+    const open = await req(e.base, "GET", "/api/requests");
+    assert.equal(open.body.total, 4);
+    assert.equal(open.body.items[0].episode, 5, "most voted first");
   });
 });
 

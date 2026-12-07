@@ -89,3 +89,15 @@ a { color: var(--accent); }
 .hit .note { border-left: 2px solid var(--line); padding-left: 6px; }
 .hit .decide { display: flex; flex-wrap: wrap; gap: 4px; }
 .hit .decide button { height: 28px; padding: 0 8px; font-size: 13px; }
+.ac { position: relative; }
+.suggest { position: absolute; z-index: 10; left: 0; right: 0; top: calc(100% + 4px); margin: 0; padding: 4px; list-style: none; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 24px rgb(0 0 0 / 0.18); max-height: 420px; overflow-y: auto; }
+.suggest li { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.suggest li.active, .suggest li:hover { background: var(--surface-2); }
+.suggest li.empty { cursor: default; }
+.suggest .s-body { flex: 1; min-width: 0; }
+.suggest .t { font-weight: 550; }
+.pick { display: flex; gap: 14px; margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.pick #pick-poster { width: 110px; flex-shrink: 0; }
+.pick-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.pick-body .t { font-weight: 600; font-size: 16px; }
+.pick-body > button { align-self: flex-start; }

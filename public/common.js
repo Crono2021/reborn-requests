@@ -67,7 +67,9 @@ export function poster(src, small = false, fallback = "") {
 
 export function what(r) {
   if (r.type === "movie") return "Película";
-  return r.season === null ? "Serie completa" : `Serie · temporada ${r.season}`;
+  if (r.season === null) return "Serie completa";
+  const season = r.season === 0 ? "especiales" : `temporada ${r.season}`;
+  return r.episode === null || r.episode === undefined ? `Serie · ${season}` : `Serie · ${season} · capítulo ${r.episode}`;
 }
 
 export function titleOf(r) {

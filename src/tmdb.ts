@@ -18,6 +18,12 @@ export interface Hit {
   poster_path: string | null;
 }
 
+export interface Season {
+  season: number;
+  name: string | null;
+  episodes: number;
+}
+
 export class TmdbNotFound extends Error {}
 export class TmdbFailed extends Error {}
 
@@ -77,6 +83,20 @@ export class Tmdb {
       if (out.length >= 20) break;
     }
     return out;
+  }
+
+  /** Seasons of a series with their episode counts (specials, season 0, last). */
+  async seasons(id: number): Promise<Season[]> {
+    const v = await this.get(`/tv/${id}`);
+    const out: Season[] = [];
+    for (const it of Array.isArray(v.seasons) ? (v.seasons as Record<string, unknown>[]) : []) {
+      const n = Number(it.season_number);
+      const episodes = Number(it.episode_count);
+      if (!Number.isInteger(n) || n < 0 || n > 500 || !Number.isInteger(episodes) || episodes < 0 || episodes > 5000) continue;
+      out.push({ season: n, name: cleanText(it.name, 100), episodes });
+      if (out.length >= 200) break;
+    }
+    return out.sort((a, b) => (a.season === 0 ? 1 : b.season === 0 ? -1 : a.season - b.season));
   }
 
   async details(kind: Kind, id: number): Promise<Info> {

@@ -8,7 +8,7 @@ export type Kind = "movie" | "series";
 export type Status = "pending" | "approved" | "rejected" | "done";
 export const STATUSES: readonly Status[] = ["pending", "approved", "rejected", "done"];
 
-/** Stored in `season` for a film or a whole series. */
+/** Stored in `season` for a film or a whole series, and in `episode` for a whole season. */
 const WHOLE = -1;
 /** Requests waiting for a decision; past it new titles are refused. */
 export const MAX_PENDING = 2000;
@@ -30,6 +30,7 @@ const MIGRATIONS = [
      kind TEXT NOT NULL CHECK (kind IN ('movie','series')),
      tmdb_id INTEGER NOT NULL CHECK (tmdb_id > 0),
      season INTEGER NOT NULL DEFAULT -1,
+     episode INTEGER NOT NULL DEFAULT -1,
      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected','done')),
      votes INTEGER NOT NULL DEFAULT 1,
      nick TEXT,
@@ -41,7 +42,7 @@ const MIGRATIONS = [
      handled_by_token INTEGER REFERENCES tokens(id) ON DELETE SET NULL,
      created_at INTEGER NOT NULL,
      updated_at INTEGER NOT NULL,
-     UNIQUE (kind, tmdb_id, season)
+     UNIQUE (kind, tmdb_id, season, episode)
    );
    CREATE INDEX requests_status ON requests(status, votes DESC);`,
 ];
@@ -63,6 +64,8 @@ export interface RequestRow {
   kind: Kind;
   tmdb_id: number;
   season: number | null;
+  /** Only with a season; null = the whole season. */
+  episode: number | null;
   status: Status;
   votes: number;
   nick: string | null;
@@ -84,17 +87,19 @@ export interface TokenRow {
   handled: number;
 }
 
-const SELECT = `SELECT id, kind, tmdb_id, season, status, votes, nick, title, year, poster_path, note,
+const SELECT = `SELECT id, kind, tmdb_id, season, episode, status, votes, nick, title, year, poster_path, note,
     handled_by, created_at, updated_at FROM requests`;
 
 function toRow(r: Record<string, unknown>): RequestRow {
   const season = Number(r.season);
+  const episode = Number(r.episode);
   const s = (k: string) => (r[k] as string | null) ?? null;
   return {
     id: Number(r.id),
     kind: r.kind as Kind,
     tmdb_id: Number(r.tmdb_id),
     season: season === WHOLE ? null : season,
+    episode: episode === WHOLE ? null : episode,
     status: r.status as Status,
     votes: Number(r.votes),
     nick: s("nick"),
@@ -115,11 +120,21 @@ export function cleanText(s: unknown, max: number): string | null {
   return t || null;
 }
 
-/** Throws InvalidError unless (kind, id, season) is a valid request target. */
-export function checkTarget(kind: Kind, tmdbId: number, season: number | null) {
-  if (!Number.isInteger(tmdbId) || tmdbId <= 0 || tmdbId > 99_999_999) throw new InvalidError("invalid TMDB id");
-  if (kind === "movie" && season !== null) throw new InvalidError("a film has no seasons");
-  if (season !== null && (!Number.isInteger(season) || season < 0 || season > 500)) throw new InvalidError("invalid season");
+/** What is asked for: a film, a whole series, a season or one episode. */
+export interface Target {
+  kind: Kind;
+  tmdbId: number;
+  season: number | null;
+  episode: number | null;
+}
+
+/** Throws InvalidError unless the target is valid. */
+export function checkTarget(t: Target) {
+  if (!Number.isInteger(t.tmdbId) || t.tmdbId <= 0 || t.tmdbId > 99_999_999) throw new InvalidError("invalid TMDB id");
+  if (t.kind === "movie" && (t.season !== null || t.episode !== null)) throw new InvalidError("a film has no seasons");
+  if (t.season !== null && (!Number.isInteger(t.season) || t.season < 0 || t.season > 500)) throw new InvalidError("invalid season");
+  if (t.episode !== null && t.season === null) throw new InvalidError("an episode needs its season");
+  if (t.episode !== null && (!Number.isInteger(t.episode) || t.episode < 1 || t.episode > 5000)) throw new InvalidError("invalid episode");
 }
 
 export class Store {
@@ -198,8 +213,10 @@ export class Store {
     return r ? toRow(r as Record<string, unknown>) : null;
   }
 
-  findRequest(kind: Kind, tmdbId: number, season: number | null): RequestRow | null {
-    const r = this.db.prepare(`${SELECT} WHERE kind = ? AND tmdb_id = ? AND season = ?`).get(kind, tmdbId, season ?? WHOLE);
+  findRequest(t: Target): RequestRow | null {
+    const r = this.db
+      .prepare(`${SELECT} WHERE kind = ? AND tmdb_id = ? AND season = ? AND episode = ?`)
+      .get(t.kind, t.tmdbId, t.season ?? WHOLE, t.episode ?? WHOLE);
     return r ? toRow(r as Record<string, unknown>) : null;
   }
 
@@ -209,18 +226,16 @@ export class Store {
    * (rejected or done) take no votes. `counted` says whether a vote was added.
    */
   submit(
-    kind: Kind,
-    tmdbId: number,
-    season: number | null,
+    target: Target,
     nick: string | null,
     info: Info,
     vote: boolean,
   ): { request: RequestRow; created: boolean; counted: boolean } {
-    checkTarget(kind, tmdbId, season);
+    checkTarget(target);
     const t = now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = this.findRequest(kind, tmdbId, season);
+      const existing = this.findRequest(target);
       let id: number;
       let created = false;
       let counted = false;
@@ -240,10 +255,10 @@ export class Store {
         if (pending >= MAX_PENDING) throw new InvalidError("too many requests waiting; try again later");
         const r = this.db
           .prepare(
-            `INSERT INTO requests (kind, tmdb_id, season, nick, title, year, poster_path, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO requests (kind, tmdb_id, season, episode, nick, title, year, poster_path, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(kind, tmdbId, season ?? WHOLE, cleanText(nick, MAX_NICK), info.title, info.year, info.poster_path, t, t);
+          .run(target.kind, target.tmdbId, target.season ?? WHOLE, target.episode ?? WHOLE, cleanText(nick, MAX_NICK), info.title, info.year, info.poster_path, t, t);
         id = Number(r.lastInsertRowid);
         created = counted = true;
       }
@@ -276,7 +291,7 @@ export class Store {
   marks(kind: Kind, ids: number[]): Map<number, Status> {
     const out = new Map<number, Status>();
     for (const id of ids) {
-      const r = this.findRequest(kind, id, null);
+      const r = this.findRequest({ kind, tmdbId: id, season: null, episode: null });
       if (r) out.set(id, r.status);
     }
     return out;
