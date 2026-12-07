@@ -53,13 +53,15 @@ export function statusChip(s) {
   return chip(t, tone);
 }
 
-export function poster(src, small = false) {
+/** TMDB cover (2:3); without one (or if it fails), the title on a plain card. */
+export function poster(src, small = false, fallback = "") {
   const box = el("div", { class: small ? "poster small" : "poster" });
+  const text = () => (fallback && !small ? el("span", { class: "poster-text" }, fallback) : "");
   if (src) {
     const img = el("img", { src, alt: "", loading: "lazy", referrerpolicy: "no-referrer" });
-    img.addEventListener("error", () => img.remove());
+    img.addEventListener("error", () => img.replaceWith(text()));
     box.append(img);
-  }
+  } else box.append(text());
   return box;
 }
 

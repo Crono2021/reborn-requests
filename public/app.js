@@ -161,7 +161,7 @@ function item(x) {
   const actions = me
     ? el(
         "div",
-        { class: "row mt" },
+        { class: "decide" },
         ...DECISIONS.filter(([s]) => s !== x.status).map(([s, label, cls]) => {
           const b = el("button", { type: "button", class: cls }, label);
           b.addEventListener("click", () => decide(x, s));
@@ -169,20 +169,21 @@ function item(x) {
         }),
       )
     : null;
+  const name = x.title ?? `TMDB ${x.tmdb_id}`;
   return el(
-    "li",
-    {},
-    poster(x.poster, true),
+    "div",
+    { class: "hit" },
     el(
       "div",
-      { class: "body" },
-      el("div", { class: "t" }, titleOf(x)),
-      el("div", { class: "muted small" }, what(x), ...by.map((b) => ` · ${b}`), " · ", tmdbLink(x)),
-      x.note ? el("div", { class: "small" }, x.note) : null,
-      actions,
+      { class: "cover" },
+      poster(x.poster, false, name),
+      el("div", { class: "badge" }, statusChip(x.status)),
     ),
-    statusChip(x.status),
-    vote,
+    el("div", { class: "t" }, titleOf(x)),
+    el("div", { class: "muted small" }, what(x), ...by.map((b) => el("div", {}, b))),
+    x.note ? el("div", { class: "small note" }, x.note) : null,
+    el("div", { class: "actions" }, vote, el("span", { class: "small" }, tmdbLink(x))),
+    actions,
   );
 }
 
@@ -190,9 +191,9 @@ async function loadList() {
   try {
     const r = await call("GET", `/api/requests?status=${listKind}`);
     const empty = { open: "Todavía no hay peticiones.", done: "Todavía no hay nada hecho.", rejected: "No hay peticiones rechazadas." }[listKind];
-    $("list").replaceChildren(...(r.items.length === 0 ? [el("li", { class: "muted" }, empty)] : r.items.map(item)));
+    $("list").replaceChildren(...(r.items.length === 0 ? [el("p", { class: "muted" }, empty)] : r.items.map(item)));
   } catch (e) {
-    $("list").replaceChildren(el("li", { class: "muted" }, errText(e)));
+    $("list").replaceChildren(el("p", { class: "muted" }, errText(e)));
   }
 }
 

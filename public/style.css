@@ -81,3 +81,11 @@ a { color: var(--accent); }
 .narrow { max-width: 260px; }
 .head-row { margin-bottom: 8px; }
 .head-row h2 { margin: 0 auto 0 0; }
+.cover { position: relative; }
+.cover .badge { position: absolute; top: 6px; left: 6px; }
+.cover .badge .chip { background: rgb(0 0 0 / 0.72); box-shadow: 0 1px 3px rgb(0 0 0 / 0.3); }
+.poster { display: flex; align-items: center; justify-content: center; }
+.poster-text { padding: 10px; text-align: center; font-weight: 600; color: var(--muted); font-size: 14px; }
+.hit .note { border-left: 2px solid var(--line); padding-left: 6px; }
+.hit .decide { display: flex; flex-wrap: wrap; gap: 4px; }
+.hit .decide button { height: 28px; padding: 0 8px; font-size: 13px; }
