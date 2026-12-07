@@ -13,11 +13,15 @@ let kind = "movie";
 let listKind = "open";
 /** The title being asked for: { kind, tmdb_id, title, year, poster, status, seasons }. */
 let picked = null;
+/** The server checks Reborn: titles it has show as available and cannot be asked for. */
+let rebornOn = false;
+const IN_REBORN = "Ya en Reborn";
 
 const ERRORS = {
   rate_limited: "Has llegado al límite por ahora. Inténtalo más tarde.",
   not_on_tmdb: "Ese título no está en TMDB.",
   busy: "Hay mucha gente buscando; inténtalo en unos segundos.",
+  in_reborn: "Ya está disponible en Reborn, no hace falta pedirlo.",
   no_search: "La búsqueda por título no está disponible.",
 };
 const errText = (e) => (e instanceof ApiError ? (ERRORS[e.code] ?? e.message) : "No se pudo completar. Inténtalo más tarde.");
@@ -121,7 +125,7 @@ function renderSuggest() {
             el("div", { class: "t" }, h.title, h.year ? el("span", { class: "muted" }, ` (${h.year})`) : null),
             h.original_title && h.original_title !== h.title ? el("div", { class: "muted small" }, h.original_title) : null,
           ),
-          h.status ? statusChip(h.status) : null,
+          h.in_reborn ? chip(kind === "movie" ? IN_REBORN : "En Reborn", "good") : h.status ? statusChip(h.status) : null,
         );
         li.addEventListener("mousedown", (e) => {
           e.preventDefault();
@@ -145,11 +149,24 @@ async function suggest(q) {
     suggestions = r.results.slice(0, 10);
     active = -1;
     renderSuggest();
+    if (rebornOn && suggestions.length) markReborn(mine, kind, suggestions);
   } catch (e) {
     if (mine === seq) {
       closeSuggest();
       notice($("msg"), errText(e), false);
     }
+  }
+}
+
+/** Marks the suggestions Reborn already has (after they show, so typing stays quick). */
+async function markReborn(mine, k, hits) {
+  try {
+    const r = await call("GET", `/api/reborn?${new URLSearchParams({ type: k, ids: hits.map((h) => h.tmdb_id).join(",") })}`);
+    for (const h of hits) h.in_reborn = r.have[h.tmdb_id] === true;
+    if (mine === seq && !$("suggest").classList.contains("hidden")) renderSuggest();
+    if (picked && picked.kind === "movie" && hits.includes(picked.src)) showPickStatus();
+  } catch {
+    /* no marks */
   }
 }
 
@@ -162,9 +179,14 @@ function fillEpisodes() {
   const season = picked?.seasons?.find((x) => String(x.season) === s);
   $("episode-box").classList.toggle("hidden", !season || season.episodes === 0);
   if (!season) return;
+  const have = new Set(season.have ?? []);
   $("episode-sel").replaceChildren(
     opt("", "Toda la temporada"),
-    ...Array.from({ length: season.episodes }, (_, i) => opt(String(i + 1), `Capítulo ${i + 1}`)),
+    ...Array.from({ length: season.episodes }, (_, i) => {
+      const o = opt(String(i + 1), `Capítulo ${i + 1}${have.has(i + 1) ? " · ya en Reborn" : ""}`);
+      o.disabled = have.has(i + 1);
+      return o;
+    }),
   );
 }
 
@@ -172,18 +194,11 @@ async function choose(h) {
   closeSuggest();
   $("q").value = "";
   notice($("msg"), "");
-  picked = { kind, ...h, seasons: null };
+  picked = { kind, ...h, seasons: null, src: h };
   $("pick-poster").replaceChildren(poster(h.poster, false, h.title));
   $("pick-title").replaceChildren(el("span", {}, h.title, h.year ? el("span", { class: "muted" }, ` (${h.year})`) : null));
-  $("pick-status").replaceChildren(
-    h.status === "done"
-      ? chip("Ya está hecha", "good")
-      : h.status === "rejected"
-        ? chip("Se pidió y no se aceptó", "bad")
-        : h.status
-          ? chip("Ya está pedida: tu petición suma un voto", "info")
-          : "",
-  );
+  picked.src = h;
+  showPickStatus();
   $("pick-series").classList.toggle("hidden", kind !== "series");
   $("pick").classList.remove("hidden");
   if (kind === "series") {
@@ -193,15 +208,55 @@ async function choose(h) {
       const r = await call("GET", `/api/tv/${h.tmdb_id}/seasons`);
       if (picked?.tmdb_id !== h.tmdb_id) return;
       picked.seasons = r.seasons;
+      const done = " · ya en Reborn";
+      const whole = opt("", `La serie completa${r.complete ? done : ""}`);
+      whole.disabled = r.complete === true;
       $("season-sel").replaceChildren(
-        opt("", "La serie completa"),
-        ...r.seasons.map((s) => opt(String(s.season), `${s.season === 0 ? "Especiales" : `Temporada ${s.season}`}${s.episodes ? ` (${s.episodes} cap.)` : ""}`)),
+        whole,
+        ...r.seasons.map((s) => {
+          const partial = !s.complete && s.have?.length ? ` · ${s.have.length} en Reborn` : "";
+          const o = opt(String(s.season), `${s.season === 0 ? "Especiales" : `Temporada ${s.season}`}${s.episodes ? ` (${s.episodes} cap.)` : ""}${s.complete ? done : partial}`);
+          o.disabled = s.complete === true;
+          return o;
+        }),
       );
+      firstEnabled($("season-sel"));
+      fillEpisodes();
+      showPickStatus();
     } catch (e) {
       notice($("msg"), errText(e), false);
     }
   }
-  $("pick-ask").focus();
+  if (rebornOn && kind === "movie" && h.in_reborn === undefined) markReborn(-1, "movie", [h]);
+  if (!$("pick-ask").disabled) $("pick-ask").focus();
+}
+
+function showPickStatus() {
+  const h = picked;
+  let all = false;
+  if (h.kind === "movie") all = h.src.in_reborn === true;
+  else all = !!h.seasons && [...$("season-sel").options].every((o) => o.disabled);
+  $("pick-ask").disabled = all;
+  $("pick-status").replaceChildren(
+    all
+      ? chip(h.kind === "movie" ? "Ya disponible en Reborn" : "Todo está ya disponible en Reborn", "good")
+      : h.status === "done"
+        ? chip("Ya está hecha", "good")
+        : h.status === "rejected"
+          ? chip("Se pidió y no se aceptó", "bad")
+          : h.status
+            ? chip("Ya está pedida: tu petición suma un voto", "info")
+            : h.kind === "series" && h.src.in_reborn
+              ? chip("Reborn ya tiene parte: lo que ya está sale marcado", "info")
+              : "",
+  );
+}
+
+/** Keeps a select on an option that can be asked for (or the first one). */
+function firstEnabled(sel) {
+  if (!sel.selectedOptions[0]?.disabled) return;
+  const o = [...sel.options].find((x) => !x.disabled);
+  if (o) sel.value = o.value;
 }
 
 function closePick() {
@@ -381,6 +436,7 @@ $("link-form").addEventListener("submit", async (e) => {
 
 call("GET", "/api/info")
   .then((i) => {
+    rebornOn = !!i.reborn;
     $("search-box").classList.toggle("hidden", !i.search);
     $("link-form").classList.toggle("hidden", i.search);
   })

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { ASKS_PER_DAY, createApp, SEARCHES_PER_MINUTE } from "../src/app.ts";
 import { Store } from "../src/db.ts";
+import { Reborn } from "../src/reborn.ts";
 import { Tmdb } from "../src/tmdb.ts";
 
 const PW = "test-admin-password-123";
@@ -73,11 +74,36 @@ interface Env {
   dir: string;
 }
 
-async function start(withKey: boolean, tmdbBase: string, trustProxy = false): Promise<Env> {
+/** Fake of Reborn's public Newznab API: film 78; series 1399 with a season 1 pack and S02E01-E03. */
+const rebornCalls: string[] = [];
+function fakeReborn(): Server {
+  return createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    rebornCalls.push(u.search);
+    const p = (k: string) => u.searchParams.get(k);
+    let items: { season?: number; episode?: number }[] = [];
+    if (p("t") === "movie" && p("tmdbid") === "78") items = [{}];
+    if (p("t") === "tvsearch" && p("tmdbid") === "1399") items = [{ season: 1 }, { season: 2, episode: 1 }, { season: 2, episode: 2 }, { season: 2, episode: 3 }];
+    const offset = Number(p("offset") ?? 0);
+    const page = items.slice(offset, offset + Number(p("limit") ?? 100));
+    const attr = (n: string, v: string) => `<newznab:attr name="${n}" value="${v}"/>`;
+    res.writeHead(200, { "content-type": "application/rss+xml" });
+    res.end(
+      `<?xml version="1.0"?><rss><channel><newznab:response offset="${offset}" total="${items.length}"/>` +
+        page
+          .map((i) => `<item><title>x</title>${attr("tmdbid", p("tmdbid")!)}${i.season !== undefined ? attr("season", `S${String(i.season).padStart(2, "0")}`) : ""}${i.episode !== undefined ? attr("episode", `E${String(i.episode).padStart(2, "0")}`) : ""}</item>`)
+          .join("") +
+        "</channel></rss>",
+    );
+  });
+}
+
+async function start(withKey: boolean, tmdbBase: string, trustProxy = false, rebornBase: string | null = null): Promise<Env> {
   const dir = mkdtempSync(join(tmpdir(), "reborn-requests-"));
   const store = new Store(join(dir, "t.db"));
   const tmdb = new Tmdb({ apiKey: withKey ? KEY : null, apiBase: `${tmdbBase}/3`, language: "es-ES", timeoutMs: 2000 });
-  const server = createApp({ adminPassword: PW, trustProxy, publicDir: join(import.meta.dirname, "..", "public") }, store, tmdb);
+  const reborn = new Reborn({ apiBase: rebornBase, timeoutMs: 2000 });
+  const server = createApp({ adminPassword: PW, trustProxy, publicDir: join(import.meta.dirname, "..", "public") }, store, tmdb, reborn);
   return { base: await listen(server), server, store, dir };
 }
 
@@ -152,7 +178,7 @@ describe("with TMDB", () => {
   });
 
   test("anyone searches, asks and votes; collaborators decide", async () => {
-    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true });
+    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: false });
     const s = await req(e.base, "GET", "/api/search?type=movie&q=Blade");
     assert.equal(s.status, 200);
     assert.equal(s.body.results.length, 2, "results without an id are dropped");
@@ -297,6 +323,57 @@ describe("seasons and episodes", () => {
     const open = await req(e.base, "GET", "/api/requests");
     assert.equal(open.body.total, 4);
     assert.equal(open.body.items[0].episode, 5, "most voted first");
+  });
+});
+
+describe("titles already in Reborn", () => {
+  let e: Env;
+  let rb: Server;
+  before(async () => {
+    rb = fakeReborn();
+    e = await start(true, fakeBase, true, await listen(rb));
+  });
+  after(async () => {
+    await stop(e);
+    await new Promise((ok) => rb.close(ok));
+  });
+  const ask = (body: object, from: string) => req(e.base, "POST", "/api/requests", { body, from });
+
+  test("show as available and cannot be asked for", async () => {
+    assert.deepEqual((await req(e.base, "GET", "/api/info")).body, { search: true, reborn: true });
+    assert.deepEqual((await req(e.base, "GET", "/api/reborn?type=movie&ids=78,335984")).body, { have: { 78: true, 335984: false } });
+    assert.deepEqual((await req(e.base, "GET", "/api/reborn?type=series&ids=1399")).body, { have: { 1399: true } });
+    assert.equal((await req(e.base, "GET", "/api/reborn?type=movie&ids=")).status, 400);
+
+    const film = await ask({ type: "movie", tmdb_id: 78 }, "10.3.0.1");
+    assert.equal(film.status, 409);
+    assert.equal(film.body.code, "in_reborn");
+    assert.equal((await ask({ type: "movie", tmdb_id: 335984 }, "10.3.0.1")).status, 201);
+
+    const s = await req(e.base, "GET", "/api/tv/1399/seasons");
+    assert.equal(s.body.complete, false);
+    const byNumber = new Map(s.body.seasons.map((x: { season: number }) => [x.season, x]));
+    assert.deepEqual(byNumber.get(1), { season: 1, name: "Temporada 1", episodes: 10, complete: true, have: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] });
+    assert.deepEqual(byNumber.get(2), { season: 2, name: "Temporada 2", episodes: 10, complete: false, have: [1, 2, 3] });
+
+    assert.equal((await ask({ type: "series", tmdb_id: 1399, season: 1 }, "10.3.0.2")).body.code, "in_reborn");
+    assert.equal((await ask({ type: "series", tmdb_id: 1399, season: 1, episode: 4 }, "10.3.0.2")).body.code, "in_reborn", "inside a season pack");
+    assert.equal((await ask({ type: "series", tmdb_id: 1399, season: 2, episode: 2 }, "10.3.0.2")).body.code, "in_reborn");
+    assert.equal((await ask({ type: "series", tmdb_id: 1399, season: 2, episode: 5 }, "10.3.0.2")).status, 201);
+    assert.equal((await ask({ type: "series", tmdb_id: 1399, season: 2 }, "10.3.0.2")).status, 201);
+    assert.equal((await ask({ type: "series", tmdb_id: 1399 }, "10.3.0.2")).status, 201);
+    // answers are cached: one full series read
+    assert.equal(rebornCalls.filter((c) => c.includes("t=tvsearch") && c.includes("limit=100")).length, 1);
+  });
+
+  test("when Reborn cannot be reached, asking still works", async () => {
+    const down = await start(true, fakeBase, false, "http://127.0.0.1:9");
+    try {
+      assert.equal((await req(down.base, "POST", "/api/requests", { body: { type: "movie", tmdb_id: 78 } })).status, 201);
+      assert.deepEqual((await req(down.base, "GET", "/api/reborn?type=movie&ids=78")).body, { have: {} });
+    } finally {
+      await stop(down);
+    }
   });
 });
 

@@ -1,8 +1,10 @@
 # reborn-requests
 
 Web de peticiones de películas y series para los colaboradores de reborn.
-Es **independiente del coordinador**: no comparte código, datos ni red con él,
-y nunca lo contacta. Se despliega aparte (pensada para
+Es **independiente del coordinador**: no comparte código ni datos con él. Lo
+único que hace, si se configura `REBORN_API_BASE`, es leer su API Newznab
+pública (la misma que usa cualquier cliente, sin token) para marcar lo que
+Reborn ya tiene y no dejar pedirlo. Se despliega aparte (pensada para
 `https://reborn-peticiones.duckdns.org`).
 
 - **Cualquiera** (`/`), sin cuenta: busca en TMDB o pega el enlace de TMDB,
@@ -40,6 +42,7 @@ ADMIN_PASSWORD=una-contraseña-larga npm start   # http://127.0.0.1:8090
 | `TRUST_PROXY` | desactivado | `1` para usar `X-Forwarded-For` (solo detrás de tu propio proxy) |
 | `TMDB_API_KEY` | vacía | activa la búsqueda por título y los títulos/portadas; sin ella se pide pegando el enlace de TMDB |
 | `TMDB_LANGUAGE` | `es-ES` | idioma de los títulos |
+| `REBORN_API_BASE` | vacía | URL de Reborn (p. ej. `https://reborn-coordinator.duckdns.org`): lo que ya tiene sale como «Ya en Reborn» y no se puede pedir. Solo se lee su API Newznab pública (`/api`), sin token; si no responde, se puede pedir igual |
 
 ## Límites y seguridad
 

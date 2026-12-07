@@ -101,3 +101,5 @@ a { color: var(--accent); }
 .pick-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
 .pick-body .t { font-weight: 600; font-size: 16px; }
 .pick-body > button { align-self: flex-start; }
+#pick-series .narrow { flex: 0 1 auto; max-width: none; }
+#pick-series { flex-wrap: wrap; }

@@ -6,11 +6,14 @@
 //   TMDB_API_KEY     optional (v3 key or v4 read token); enables title search
 //   TMDB_LANGUAGE    default es-ES
 //   TRUST_PROXY      1 = use X-Forwarded-For (only behind your own proxy)
+//   REBORN_API_BASE  optional, e.g. https://reborn.example (its public Newznab
+//                    API at /api): titles Reborn already has cannot be asked for
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app.ts";
 import { Store } from "./db.ts";
+import { Reborn } from "./reborn.ts";
 import { Tmdb } from "./tmdb.ts";
 
 const env = process.env;
@@ -28,6 +31,7 @@ const tmdb = new Tmdb({
   language: env.TMDB_LANGUAGE ?? "es-ES",
   timeoutMs: 10_000,
 });
+const reborn = new Reborn({ apiBase: env.REBORN_API_BASE?.trim() || null, timeoutMs: 5000 });
 const server = createApp(
   {
     adminPassword: password,
@@ -36,11 +40,12 @@ const server = createApp(
   },
   store,
   tmdb,
+  reborn,
 );
 const port = Number(env.PORT ?? 8090);
 const host = env.BIND ?? "127.0.0.1";
 server.listen(port, host, () => {
-  console.log(`reborn-requests on http://${host}:${port} (TMDB ${tmdb.enabled ? "on" : "off"})`);
+  console.log(`reborn-requests on http://${host}:${port} (TMDB ${tmdb.enabled ? "on" : "off"}, Reborn check ${reborn.enabled ? "on" : "off"})`);
 });
 const stop = () => server.close(() => (store.close(), process.exit(0)));
 process.on("SIGTERM", stop);

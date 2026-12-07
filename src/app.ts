@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { checkTarget, type Target, InvalidError, NotFoundError, STATUSES, type Info, type Kind, type RequestRow, type Status, Store } from "./db.ts";
+import { episodeHave, Reborn, seasonComplete, seriesComplete } from "./reborn.ts";
 import { posterUrl, type Season, Tmdb, TmdbNotFound } from "./tmdb.ts";
 
 export interface Config {
@@ -150,7 +151,7 @@ function view(r: RequestRow) {
   };
 }
 
-export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
+export function createApp(cfg: Config, store: Store, tmdb: Tmdb, reborn = new Reborn({ apiBase: null, timeoutMs: 5000 })): Server {
   const adminHash = createHash("sha256").update(cfg.adminPassword).digest();
   const sessions = new Map<string, number>();
   const authFailures = new Limiter(AUTH_WINDOW_MS, AUTH_FAILURES);
@@ -220,6 +221,38 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
     }
   };
 
+  /** A series' seasons from TMDB, cached for an hour. */
+  const seasonsOf = async (id: number): Promise<Season[]> => {
+    let c = seasonsCache.get(id);
+    if (!c || Date.now() - c.at > SEASONS_TTL_MS) {
+      c = { at: Date.now(), seasons: await tmdbCall(() => tmdb.seasons(id)) };
+      if (seasonsCache.size >= SEARCH_CACHE_MAX) seasonsCache.clear();
+      seasonsCache.set(id, c);
+    }
+    return c.seasons;
+  };
+
+  /**
+   * True when Reborn already has what the target asks for: the film, the
+   * episode, every episode of the season, or every season of the series.
+   * When Reborn (or TMDB, for episode counts) cannot be asked, false: the
+   * request goes through and a collaborator decides.
+   */
+  const inReborn = async (t: Target): Promise<boolean> => {
+    if (!reborn.enabled) return false;
+    try {
+      if (t.kind === "movie") return await reborn.movie(t.tmdbId);
+      const have = await reborn.series(t.tmdbId);
+      if (t.season !== null && t.episode !== null) return episodeHave(have, t.season, t.episode);
+      const seasons = tmdb.enabled ? await seasonsOf(t.tmdbId).catch(() => [] as Season[]) : [];
+      if (t.season !== null) return seasonComplete(have, t.season, seasons.find((s) => s.season === t.season)?.episodes);
+      return seriesComplete(have, seasons);
+    } catch (e) {
+      console.warn("Reborn check failed:", (e as Error).message);
+      return false;
+    }
+  };
+
   /** Title details from TMDB for a new request; null info when TMDB is off or down. */
   const infoFor = async (kind: Kind, id: number): Promise<Info> => {
     const none = { title: null, year: null, poster_path: null };
@@ -247,7 +280,27 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
     if (m === "GET" && path === "/healthz") return send(res, 200, { ok: true });
 
     // ───── public ─────
-    if (path === "/api/info" && m === "GET") return send(res, 200, { search: tmdb.enabled });
+    if (path === "/api/info" && m === "GET") return send(res, 200, { search: tmdb.enabled, reborn: reborn.enabled });
+    if (path === "/api/reborn" && m === "GET") {
+      // which of these titles Reborn has (films: the film; series: anything)
+      if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
+      const kind = parseKind(url.searchParams.get("type"));
+      const ids = [...new Set((url.searchParams.get("ids") ?? "").split(",").filter(Boolean).map((v) => parseId(v)))];
+      if (ids.length === 0 || ids.length > 20) throw new HttpError(400, "invalid", "1 to 20 ids");
+      const have: Record<number, boolean> = {};
+      if (reborn.enabled) {
+        await Promise.all(
+          ids.map(async (id) => {
+            try {
+              have[id] = await (kind === "movie" ? reborn.movie(id) : reborn.seriesAny(id));
+            } catch (e) {
+              console.warn("Reborn check failed:", (e as Error).message);
+            }
+          }),
+        );
+      }
+      return send(res, 200, { have });
+    }
     if (path === "/api/search" && m === "GET") {
       if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
       const kind = parseKind(url.searchParams.get("type"));
@@ -278,13 +331,28 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
       if (!searches.hit(ipOf(req))) throw new HttpError(429, "rate_limited", "too many searches; wait a minute");
       if (!tmdb.enabled) throw new HttpError(503, "no_search", "title search is not available");
       const id = parseId(tv[1]);
-      let c = seasonsCache.get(id);
-      if (!c || Date.now() - c.at > SEASONS_TTL_MS) {
-        c = { at: Date.now(), seasons: await tmdbCall(() => tmdb.seasons(id)) };
-        if (seasonsCache.size >= SEARCH_CACHE_MAX) seasonsCache.clear();
-        seasonsCache.set(id, c);
+      const seasons = await seasonsOf(id);
+      let have = null;
+      if (reborn.enabled) {
+        try {
+          have = await reborn.series(id);
+        } catch (e) {
+          console.warn("Reborn check failed:", (e as Error).message);
+        }
       }
-      return send(res, 200, { seasons: c.seasons });
+      if (!have) return send(res, 200, { complete: null, seasons });
+      const h = have;
+      return send(res, 200, {
+        complete: seriesComplete(h, seasons),
+        seasons: seasons.map((s) => {
+          const got = h.get(s.season);
+          return {
+            ...s,
+            complete: seasonComplete(h, s.season, s.episodes),
+            have: got === "all" ? Array.from({ length: s.episodes }, (_, i) => i + 1) : [...(got ?? [])].sort((a, b) => a - b),
+          };
+        }),
+      });
     }
     if (path === "/api/requests" && m === "GET") {
       const which = url.searchParams.get("status") ?? "open";
@@ -307,6 +375,7 @@ export function createApp(cfg: Config, store: Store, tmdb: Tmdb): Server {
         store.findRequest(target) ??
         store.findRequest({ ...target, episode: null }) ??
         store.findRequest({ ...target, season: null, episode: null });
+      if (await inReborn(target)) throw new HttpError(409, "in_reborn", "Reborn already has it");
       const info = known?.title ? { title: known.title, year: known.year, poster_path: known.poster_path } : await infoFor(kind, tmdbId);
       const vote = firstVote(ip, `${kind}:${tmdbId}:${target.season ?? -1}:${target.episode ?? -1}`);
       const r = store.submit(target, typeof b.nick === "string" ? b.nick : null, info, vote);
