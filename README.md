@@ -63,6 +63,9 @@ ADMIN_PASSWORD=una-contraseña-larga npm start   # http://127.0.0.1:8090
 
 ## Despliegue en la VPS (systemd + Caddy)
 
+La unidad usa `/usr/local/bin/node` (Node 24; en la VPS, el binario oficial de
+nodejs.org en `/opt/node`, comprobado con `SHASUMS256.txt`).
+
 ```sh
 sudo useradd --system --home /var/lib/reborn-requests --create-home reborn-requests
 sudo mkdir -p /opt/reborn-requests /etc/reborn-requests
