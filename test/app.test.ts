@@ -128,7 +128,7 @@ describe("with TMDB", () => {
   after(() => stop(e));
 
   test("pages are served with a strict CSP", async () => {
-    for (const p of ["/", "/admin", "/app.js", "/admin.js", "/common.js", "/style.css"]) {
+    for (const p of ["/", "/admin", "/app.js", "/admin.js", "/common.js", "/style.css", "/logo.png", "/favicon.png"]) {
       const r = await fetch(e.base + p);
       assert.equal(r.status, 200, p);
       assert.match(r.headers.get("content-security-policy")!, /script-src 'self'/);

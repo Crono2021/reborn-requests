@@ -34,7 +34,7 @@ body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 syste
 main { max-width: 960px; margin: 0 auto; padding: 20px 16px 48px; }
 header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
 header .brand { font-weight: 650; font-size: 18px; margin-right: auto; display: flex; align-items: center; gap: 8px; }
-header .brand img { width: 28px; height: 28px; }
+header .brand img { width: 40px; height: 40px; border-radius: 8px; }
 h1 { font-size: 22px; margin: 0 0 4px; }
 h2 { font-size: 16px; margin: 0 0 12px; }
 .muted { color: var(--muted); }

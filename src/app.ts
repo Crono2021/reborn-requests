@@ -81,7 +81,8 @@ const STATIC: Record<string, [string, string]> = {
   "/admin.js": ["admin.js", "text/javascript; charset=utf-8"],
   "/common.js": ["common.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"],
-  "/favicon.svg": ["favicon.svg", "image/svg+xml"],
+  "/favicon.png": ["favicon.png", "image/png"],
+  "/logo.png": ["logo.png", "image/png"],
 };
 
 const HEADERS = {
