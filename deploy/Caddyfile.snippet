@@ -1,0 +1,5 @@
+# Añadir al Caddyfile de la VPS (Caddy obtiene el certificado HTTPS solo).
+reborn-peticiones.duckdns.org {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8090
+}

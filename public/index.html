@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+    <title>Peticiones</title>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand"><img src="/favicon.svg" alt="" /> Peticiones</div>
+        <span id="who" class="muted small"></span>
+        <button id="logout" class="secondary hidden" type="button">Salir</button>
+      </header>
+
+      <section id="login" class="card hidden">
+        <h1>Acceso de colaboradores</h1>
+        <p class="muted">Pega el token de acceso que te ha dado el administrador. Se guarda solo en este navegador.</p>
+        <form id="login-form" class="row">
+          <input id="token" class="grow" type="password" autocomplete="off" placeholder="rq_…" aria-label="Token de acceso" required />
+          <button type="submit">Entrar</button>
+        </form>
+        <div id="login-msg"></div>
+      </section>
+
+      <section id="app" class="hidden">
+        <div class="card">
+          <h1>Pide una película o serie</h1>
+          <p class="muted small">Cada petición se revisa. Pedir algo no garantiza que se consiga.</p>
+          <div class="row spaced">
+            <div class="seg" role="group" aria-label="Tipo">
+              <button type="button" data-kind="movie" aria-pressed="true">Películas</button>
+              <button type="button" data-kind="series" aria-pressed="false">Series</button>
+            </div>
+          </div>
+          <form id="search-form" class="row">
+            <input id="q" class="grow" maxlength="100" placeholder="Buscar por título, p. ej. Blade Runner" aria-label="Buscar por título" />
+            <button type="submit">Buscar</button>
+          </form>
+          <form id="link-form" class="hidden">
+            <p class="muted small">La búsqueda por título no está disponible. Pega el enlace de TMDB (themoviedb.org) o su número.</p>
+            <div class="row">
+              <input id="link" class="grow" maxlength="200" placeholder="https://www.themoviedb.org/movie/78" aria-label="Enlace o id de TMDB" />
+              <button type="submit">Pedir</button>
+            </div>
+          </form>
+          <div id="season-box" class="hidden mt narrow">
+            <label for="season">Temporada (vacío = serie completa)</label>
+            <input id="season" inputmode="numeric" maxlength="3" />
+          </div>
+          <div id="msg"></div>
+          <div id="results" class="grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="row head-row">
+            <h2>Peticiones</h2>
+            <div class="seg" role="group" aria-label="Lista">
+              <button type="button" data-list="open" aria-pressed="true">Abiertas</button>
+              <button type="button" data-list="done" aria-pressed="false">Disponibles</button>
+            </div>
+          </div>
+          <ul id="list" class="list"></ul>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

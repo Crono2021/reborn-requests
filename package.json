@@ -1,0 +1,20 @@
+{
+  "name": "reborn-requests",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Web de peticiones de películas y series para colaboradores, independiente del coordinador.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "dev": "node --watch src/server.ts",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "5.9.3"
+  }
+}

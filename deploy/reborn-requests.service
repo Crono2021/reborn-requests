@@ -1,0 +1,21 @@
+[Unit]
+Description=reborn-requests (web de peticiones)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=reborn-requests
+Group=reborn-requests
+WorkingDirectory=/opt/reborn-requests
+EnvironmentFile=/etc/reborn-requests/requests.env
+ExecStart=/usr/bin/node src/server.ts
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/reborn-requests
+
+[Install]
+WantedBy=multi-user.target

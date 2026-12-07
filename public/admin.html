@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+    <title>Peticiones · administración</title>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand"><img src="/favicon.svg" alt="" /> Peticiones · administración</div>
+        <button id="logout" class="secondary hidden" type="button">Salir</button>
+      </header>
+
+      <section id="login" class="card hidden">
+        <h1>Administración</h1>
+        <form id="login-form" class="row">
+          <input id="password" class="grow" type="password" autocomplete="current-password" placeholder="Contraseña" aria-label="Contraseña" required />
+          <button type="submit">Entrar</button>
+        </form>
+        <div id="login-msg"></div>
+      </section>
+
+      <section id="app" class="hidden">
+        <div class="card">
+          <div class="row head-row">
+            <h2>Peticiones</h2>
+            <div class="seg" role="group" aria-label="Estado">
+              <button type="button" data-status="pending" aria-pressed="true">Pendientes</button>
+              <button type="button" data-status="approved" aria-pressed="false">Aprobadas</button>
+              <button type="button" data-status="done" aria-pressed="false">Disponibles</button>
+              <button type="button" data-status="rejected" aria-pressed="false">Rechazadas</button>
+              <button type="button" data-status="all" aria-pressed="false">Todas</button>
+            </div>
+          </div>
+          <p class="muted small">Aprobar no hace nada por sí solo: cuando el contenido esté disponible, márcalo como «Disponible» y los colaboradores lo verán.</p>
+          <div id="msg"></div>
+          <ul id="requests" class="list"></ul>
+        </div>
+
+        <div class="card">
+          <h2>Tokens de colaboradores</h2>
+          <form id="token-form" class="row">
+            <input id="label" class="grow" maxlength="40" placeholder="Nombre del colaborador" aria-label="Nombre del colaborador" required />
+            <button type="submit">Crear token</button>
+          </form>
+          <div id="new-token"></div>
+          <ul id="tokens" class="list mt"></ul>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/admin.js"></script>
+  </body>
+</html>
