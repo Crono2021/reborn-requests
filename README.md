@@ -42,7 +42,7 @@ ADMIN_PASSWORD=una-contraseña-larga npm start   # http://127.0.0.1:8090
 | `TRUST_PROXY` | desactivado | `1` para usar `X-Forwarded-For` (solo detrás de tu propio proxy) |
 | `TMDB_API_KEY` | vacía | activa la búsqueda por título y los títulos/portadas; sin ella se pide pegando el enlace de TMDB |
 | `TMDB_LANGUAGE` | `es-ES` | idioma de los títulos |
-| `REBORN_API_BASE` | vacía | URL de Reborn (p. ej. `https://reborn-coordinator.duckdns.org`): lo que ya tiene sale como «Ya en Reborn» y no se puede pedir. Solo se lee su API Newznab pública (`/api`), sin token; si no responde, se puede pedir igual |
+| `REBORN_API_BASE` | vacía | URL de Reborn (p. ej. `https://coordinator.reborn.dns.army`): lo que ya tiene sale como «Ya en Reborn» y no se puede pedir. Solo se lee su API Newznab pública (`/api`), sin token; si no responde, se puede pedir igual |
 
 ## Límites y seguridad
 
