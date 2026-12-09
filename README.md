@@ -5,6 +5,7 @@ Es **independiente del coordinador**: no comparte código ni datos con él. Lo
 único que hace, si se configura `REBORN_API_BASE`, es leer su API Newznab
 pública (la misma que usa cualquier cliente, sin token) para marcar lo que
 Reborn ya tiene y no dejar pedirlo. Se despliega aparte (pensada para
+`https://peticiones.reborn.dns.army`; también responde en el antiguo
 `https://reborn-peticiones.duckdns.org`).
 
 - **Cualquiera** (`/`), sin cuenta: busca en TMDB o pega el enlace de TMDB,
