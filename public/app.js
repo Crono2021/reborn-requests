@@ -310,7 +310,11 @@ function item(x) {
   const by = [
     x.nick ? `pedida por ${x.nick}` : null,
     x.source ? `falta respecto a ${x.source}` : null,
-    x.handled_by && x.status !== "pending" ? `${{ approved: "aceptada", in_progress: "en curso por", done: "hecha", rejected: "rechazada" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}` : null,
+    x.handled_by && x.status !== "pending"
+      ? `${{ approved: "aceptada", in_progress: "en curso por", done: "hecha", rejected: "rechazada" }[x.status] ?? x.status}${x.status === "in_progress" ? "" : " por"} ${x.handled_by}`
+      : x.status === "done"
+        ? "hecha (ya en Reborn)"
+        : null,
   ].filter(Boolean);
   const takenByOther = x.status === "in_progress" && x.mine === false;
   const allowed =

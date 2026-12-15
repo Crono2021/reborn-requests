@@ -96,9 +96,9 @@ function fakeReborn(): Server {
       if (p("season") !== null) items = items.filter((i) => i.season === Number(p("season")));
     }
     if (p("t") === "tvsearch" && p("tmdbid") === "9999") {
-      // Long multi-quality series (>1000 NZBs): season 1 sits past offset 1000.
-      items = Array.from({ length: 1200 }, (_, i) =>
-        i < 1150 ? { season: 20, episode: (i % 25) + 1 } : { season: 1, episode: (i - 1150) + 1 },
+      // Long multi-quality series (>2500 NZBs): season 1 sits past page 25 (offset 2550..2599).
+      items = Array.from({ length: 2600 }, (_, i) =>
+        i < 2550 ? { season: 20, episode: (i % 25) + 1 } : { season: 1, episode: (i - 2550) + 1 },
       );
       if (p("season") !== null) items = items.filter((i) => i.season === Number(p("season")));
     }
@@ -437,10 +437,25 @@ describe("titles already in Reborn", () => {
     await r.season(1399, 2);
     assert.equal(rebornCalls.length - beforeSeason, 2, "forget() clears per-season cache too");
 
-    // Long multi-quality series (>1000 NZBs): season 1 past offset 1000 is still found
-    const longHave = await r.series(9999);
-    const s1 = longHave.get(1);
-    assert.ok(s1 instanceof Set && s1.has(1) && s1.has(50), "past-1000 NZBs are not truncated");
+    // Long multi-quality series (26 pages / 2600 NZBs): completes past page 25 even when
+    // single lookups hit maxWaitMs under a concurrent burst.
+    const paced = new Reborn({
+      apiBase: rbBase,
+      apiKey: REBORN_KEY,
+      timeoutMs: 2000,
+      perMinute: 3000,
+      burst: 2,
+      maxWaitMs: 60,
+      seriesMaxWaitMs: 1000,
+    });
+    const [longRes, ...burstRes] = await Promise.allSettled([
+      paced.series(9999),
+      ...Array.from({ length: 12 }, (_, i) => paced.movie(500 + i)),
+    ]);
+    assert.equal(longRes.status, "fulfilled", "26-page series survives concurrent burst");
+    assert.ok(burstRes.some((x) => x.status === "rejected"), "single calls still fail fast on overflow");
+    const s1 = longRes.value.get(1);
+    assert.ok(s1 instanceof Set && s1.has(1) && s1.has(50), "26-page series past page 25 is not truncated");
   });
 
   test("voting an already-open request that Reborn now has closes it automatically", async () => {

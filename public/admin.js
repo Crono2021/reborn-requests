@@ -94,7 +94,11 @@ async function loadRequests(more = false) {
                   tmdbLink(x),
                   x.nick ? ` · pedida por ${x.nick}` : "",
                   x.source ? ` · falta respecto a ${x.source}` : "",
-                  x.handled_by && x.status !== "pending" ? ` · ${x.status === "in_progress" ? "en curso" : "decidida"} por ${x.handled_by}` : "",
+                  x.handled_by && x.status !== "pending"
+                    ? ` · ${x.status === "in_progress" ? "en curso" : "decidida"} por ${x.handled_by}`
+                    : x.status === "done"
+                      ? " · hecha (ya en Reborn)"
+                      : "",
                   ` · ${date(x.created_at)}`,
                 ),
                 x.note ? el("div", { class: "small" }, x.note) : null,

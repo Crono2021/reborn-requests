@@ -16,6 +16,8 @@ export interface RebornConfig {
   burst?: number;
   /** Longest wait for our own budget before giving up (default {@link MAX_WAIT_MS}). */
   maxWaitMs?: number;
+  /** Longest wait for multi-page series/season scans (default {@link SERIES_MAX_WAIT_MS}). */
+  seriesMaxWaitMs?: number;
 }
 
 /** Episodes Reborn has, per season; "all" for a whole-season pack. */
@@ -31,6 +33,8 @@ const CACHE_MAX = 5000;
 const CALLS_PER_MINUTE = 90;
 const BURST = 15;
 const MAX_WAIT_MS = 5000;
+/** Multi-page series/season scans tolerate a longer queue wait so concurrent traffic does not abort them mid-scan. */
+const SERIES_MAX_WAIT_MS = 15_000;
 const PAGE = 100;
 const MAX_PAGES = 30;
 const MAX_SEASON_PAGES = 10;
@@ -53,7 +57,7 @@ export class Reborn {
   }
 
   /** Takes one call from our budget, waiting a little if needed. */
-  private async take(): Promise<void> {
+  private async take(maxWaitMs = this.cfg.maxWaitMs ?? MAX_WAIT_MS): Promise<void> {
     const rate = (this.cfg.perMinute ?? CALLS_PER_MINUTE) / 60_000;
     const burst = this.cfg.burst ?? BURST;
     const t = Date.now();
@@ -63,15 +67,15 @@ export class Reborn {
     b.tokens -= 1;
     if (b.tokens >= 0) return;
     const wait = -b.tokens / rate;
-    if (wait > (this.cfg.maxWaitMs ?? MAX_WAIT_MS)) {
+    if (wait > maxWaitMs) {
       b.tokens += 1;
       throw new RebornFailed("over our own call budget");
     }
     await new Promise((ok) => setTimeout(ok, wait));
   }
 
-  private async get(params: Record<string, string>): Promise<string> {
-    await this.take();
+  private async get(params: Record<string, string>, maxWaitMs?: number): Promise<string> {
+    await this.take(maxWaitMs);
     const url = new URL(this.cfg.apiBase!.replace(/\/$/, "") + "/api");
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
     let r: Response;
@@ -135,14 +139,18 @@ export class Reborn {
     }
     return this.cached(`ss:${id}:${season}`, async () => {
       const have: SeriesHave = new Map();
+      const maxWait = this.cfg.seriesMaxWaitMs ?? Math.max(this.cfg.maxWaitMs ?? 0, SERIES_MAX_WAIT_MS);
       for (let page = 0; page < MAX_SEASON_PAGES; page++) {
-        const xml = await this.get({
-          t: "tvsearch",
-          tmdbid: String(id),
-          season: String(season),
-          limit: String(PAGE),
-          offset: String(page * PAGE),
-        });
+        const xml = await this.get(
+          {
+            t: "tvsearch",
+            tmdbid: String(id),
+            season: String(season),
+            limit: String(PAGE),
+            offset: String(page * PAGE),
+          },
+          maxWait,
+        );
         const count = parseSeriesItems(xml, have, season);
         if ((page + 1) * PAGE >= total(xml) || count === 0) break;
       }
@@ -154,8 +162,12 @@ export class Reborn {
   series(id: number): Promise<SeriesHave> {
     return this.cached(`s:${id}`, async () => {
       const have: SeriesHave = new Map();
+      const maxWait = this.cfg.seriesMaxWaitMs ?? Math.max(this.cfg.maxWaitMs ?? 0, SERIES_MAX_WAIT_MS);
       for (let page = 0; page < MAX_PAGES; page++) {
-        const xml = await this.get({ t: "tvsearch", tmdbid: String(id), limit: String(PAGE), offset: String(page * PAGE) });
+        const xml = await this.get(
+          { t: "tvsearch", tmdbid: String(id), limit: String(PAGE), offset: String(page * PAGE) },
+          maxWait,
+        );
         const count = parseSeriesItems(xml, have);
         if ((page + 1) * PAGE >= total(xml) || count === 0) break;
       }
