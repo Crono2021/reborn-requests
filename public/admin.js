@@ -34,15 +34,15 @@ const ACTIONS = [
   ["pending", "A pendiente", "secondary"],
 ];
 
-async function setStatus(id, s) {
+async function setStatus(x, s) {
   let note;
   if (s === "rejected" || s === "done") {
-    const n = prompt(s === "rejected" ? "Motivo (opcional, lo verán los colaboradores):" : "Nota (opcional, p. ej. dónde está):", "");
+    const n = prompt(s === "rejected" ? "Motivo (opcional, lo verán los colaboradores):" : "Nota (opcional, p. ej. dónde está):", x.note ?? "");
     if (n === null) return;
     note = n;
   }
   try {
-    await api("POST", `/api/admin/requests/${id}`, note === undefined ? { status: s } : { status: s, note });
+    await api("POST", `/api/admin/requests/${x.id}`, note === undefined ? { status: s } : { status: s, note });
     loadRequests();
   } catch (e) {
     notice($("msg"), e.message, false);
@@ -75,7 +75,7 @@ async function loadRequests(more = false) {
             });
             const buttons = ACTIONS.filter(([s]) => s !== x.status).map(([s, label, cls]) => {
               const b = el("button", { type: "button", class: cls }, label);
-              b.addEventListener("click", () => setStatus(x.id, s));
+              b.addEventListener("click", () => setStatus(x, s));
               return b;
             });
             return el(

@@ -32,13 +32,15 @@ const CALLS_PER_MINUTE = 90;
 const BURST = 15;
 const MAX_WAIT_MS = 5000;
 const PAGE = 100;
-const MAX_PAGES = 10;
+const MAX_PAGES = 30;
+const MAX_SEASON_PAGES = 10;
 
 export class RebornFailed extends Error {}
 
 export class Reborn {
   cfg: RebornConfig;
   private cache = new Map<string, { at: number; v: unknown }>();
+  private inflight = new Map<string, Promise<unknown>>();
   /** Our call budget; negative tokens are calls already waiting. */
   private bucket: { tokens: number; at: number } | null = null;
 
@@ -89,16 +91,30 @@ export class Reborn {
   private async cached<T>(key: string, f: () => Promise<T>): Promise<T> {
     const c = this.cache.get(key);
     if (c && Date.now() - c.at < TTL_MS) return c.v as T;
-    const v = await f();
-    if (this.cache.size >= CACHE_MAX) this.cache.clear();
-    this.cache.set(key, { at: Date.now(), v });
-    return v;
+    const pending = this.inflight.get(key);
+    if (pending) return pending as Promise<T>;
+    const p = f()
+      .then((v) => {
+        if (this.cache.size >= CACHE_MAX) this.cache.clear();
+        this.cache.set(key, { at: Date.now(), v });
+        return v;
+      })
+      .finally(() => {
+        this.inflight.delete(key);
+      });
+    this.inflight.set(key, p);
+    return p;
   }
 
   /** Drops what is cached of a title (something of it was just uploaded). */
   forget(kind: "movie" | "series", id: number) {
     if (kind === "movie") this.cache.delete(`m:${id}`);
-    else for (const k of ["a", "s"]) this.cache.delete(`${k}:${id}`);
+    else {
+      this.cache.delete(`a:${id}`);
+      this.cache.delete(`s:${id}`);
+      const prefix = `ss:${id}:`;
+      for (const k of this.cache.keys()) if (k.startsWith(prefix)) this.cache.delete(k);
+    }
   }
 
   /** True when Reborn has the film. */
@@ -111,27 +127,56 @@ export class Reborn {
     return this.cached(`a:${id}`, async () => total(await this.get({ t: "tvsearch", tmdbid: String(id), limit: "1" })) > 0);
   }
 
+  /** Episodes Reborn has of one season ("all" for a whole-season pack). */
+  season(id: number, season: number): Promise<Set<number> | "all"> {
+    const full = this.cache.get(`s:${id}`);
+    if (full && Date.now() - full.at < TTL_MS) {
+      return Promise.resolve((full.v as SeriesHave).get(season) ?? new Set<number>());
+    }
+    return this.cached(`ss:${id}:${season}`, async () => {
+      const have: SeriesHave = new Map();
+      for (let page = 0; page < MAX_SEASON_PAGES; page++) {
+        const xml = await this.get({
+          t: "tvsearch",
+          tmdbid: String(id),
+          season: String(season),
+          limit: String(PAGE),
+          offset: String(page * PAGE),
+        });
+        const count = parseSeriesItems(xml, have, season);
+        if ((page + 1) * PAGE >= total(xml) || count === 0) break;
+      }
+      return have.get(season) ?? new Set<number>();
+    });
+  }
+
   /** Every season and episode Reborn has of a series. */
   series(id: number): Promise<SeriesHave> {
     return this.cached(`s:${id}`, async () => {
       const have: SeriesHave = new Map();
       for (let page = 0; page < MAX_PAGES; page++) {
         const xml = await this.get({ t: "tvsearch", tmdbid: String(id), limit: String(PAGE), offset: String(page * PAGE) });
-        const items = xml.split("<item>").slice(1);
-        for (const it of items) {
-          const s = it.match(/name="season" value="S(\d+)"/);
-          if (!s) continue;
-          const season = Number(s[1]);
-          const e = it.match(/name="episode" value="E(\d+)"/);
-          const cur = have.get(season);
-          if (!e) have.set(season, "all");
-          else if (cur !== "all") have.set(season, (cur ?? new Set()).add(Number(e[1])));
-        }
-        if ((page + 1) * PAGE >= total(xml) || items.length === 0) break;
+        const count = parseSeriesItems(xml, have);
+        if ((page + 1) * PAGE >= total(xml) || count === 0) break;
       }
       return have;
     });
   }
+}
+
+function parseSeriesItems(xml: string, have: SeriesHave, onlySeason?: number): number {
+  const items = xml.split("<item>").slice(1);
+  for (const it of items) {
+    const s = it.match(/name="season" value="S(\d+)"/);
+    if (!s) continue;
+    const season = Number(s[1]);
+    if (onlySeason !== undefined && season !== onlySeason) continue;
+    const e = it.match(/name="episode" value="E(\d+)"/);
+    const cur = have.get(season);
+    if (!e) have.set(season, "all");
+    else if (cur !== "all") have.set(season, (cur ?? new Set()).add(Number(e[1])));
+  }
+  return items.length;
 }
 
 function total(xml: string): number {
